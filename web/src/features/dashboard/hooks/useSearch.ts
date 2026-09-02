@@ -21,7 +21,7 @@ export function useSearch() {
             name: item.filename,
             isDir: item.is_folder,
             parentId: item.parent_id || "0",
-            lastModified: new Date(item.created_at).getTime() / 1000,
+            lastModified: new Date(item.updated_at || item.created_at).getTime() / 1000,
             scanStatus: item.scan_status,
             size: item.size,
             mimeType: item.mime_type,

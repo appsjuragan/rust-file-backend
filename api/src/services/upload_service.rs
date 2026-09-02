@@ -70,7 +70,7 @@ pub struct PendingSessionResponse {
     pub total_chunks: i32,
     pub uploaded_chunks: i32,
     pub uploaded_parts: Vec<i32>,
-    pub created_at: chrono::DateTime<chrono::FixedOffset>,
+    pub created_at: chrono::DateTime<Utc>,
 }
 
 pub struct UploadService {
@@ -126,8 +126,8 @@ impl UploadService {
             uploaded_chunks: Set(0),
             parts: Set(json!([])),
             status: Set("pending".to_string()),
-            created_at: Set(Utc::now().into()),
-            expires_at: Set((Utc::now() + chrono::Duration::hours(24)).into()),
+            created_at: Set(Utc::now()),
+            expires_at: Set(Utc::now() + chrono::Duration::hours(24)),
         };
 
         let saved_session = session.insert(&self.db).await?;

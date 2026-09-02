@@ -61,13 +61,42 @@ export const SearchFilter: React.FC<SearchFilterProps> = ({
     });
   };
 
+  const formatToLocalDateInput = (isoStr?: string): string => {
+    if (!isoStr) return "";
+    const d = new Date(isoStr);
+    if (isNaN(d.getTime())) return "";
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  };
+
   const handleDateChange = (
     field: "start_date" | "end_date",
     value: string,
   ) => {
+    if (!value) {
+      onFiltersChange({
+        ...filters,
+        [field]: undefined,
+      });
+      return;
+    }
+
+    const [year, month, day] = value.split("-").map(Number);
+    if (!year || !month || !day) return;
+
+    // Use local timezone day boundaries:
+    // "start_date" ("After"): beginning of the selected day (00:00:00.000 local)
+    // "end_date" ("Before"): end of the selected day (23:59:59.999 local)
+    const dateObj =
+      field === "start_date"
+        ? new Date(year, month - 1, day, 0, 0, 0, 0)
+        : new Date(year, month - 1, day, 23, 59, 59, 999);
+
     onFiltersChange({
       ...filters,
-      [field]: value ? new Date(value).toISOString() : undefined,
+      [field]: dateObj.toISOString(),
     });
   };
 
@@ -160,9 +189,7 @@ export const SearchFilter: React.FC<SearchFilterProps> = ({
                 <label>After</label>
                 <input
                   type="date"
-                  value={
-                    filters.start_date ? filters.start_date.split("T")[0] : ""
-                  }
+                  value={formatToLocalDateInput(filters.start_date)}
                   onChange={(e) =>
                     handleDateChange("start_date", e.target.value)
                   }
@@ -172,7 +199,7 @@ export const SearchFilter: React.FC<SearchFilterProps> = ({
                 <label>Before</label>
                 <input
                   type="date"
-                  value={filters.end_date ? filters.end_date.split("T")[0] : ""}
+                  value={formatToLocalDateInput(filters.end_date)}
                   onChange={(e) => handleDateChange("end_date", e.target.value)}
                 />
               </div>

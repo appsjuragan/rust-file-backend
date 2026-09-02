@@ -19,6 +19,7 @@ pub struct FileMetadataResponse {
     pub is_folder: bool,
     pub parent_id: Option<String>,
     pub created_at: chrono::DateTime<Utc>,
+    pub updated_at: chrono::DateTime<Utc>,
     pub expires_at: Option<chrono::DateTime<Utc>>,
     pub tags: Vec<String>,
     pub category: Option<String>,

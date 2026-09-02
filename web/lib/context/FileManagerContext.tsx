@@ -153,7 +153,7 @@ interface ProviderInterface {
   setPinModalFile: Dispatch<FileType | null>;
   setPinModalMode: Dispatch<"lock" | "unlock" | "access" | "bulk_unlock">;
   setPinModalTitle: Dispatch<string>;
-  setPinModalOnConfirm: Dispatch<((pin: string) => Promise<void>) | null>;
+  setPinModalOnConfirm: Dispatch<SetStateAction<((pin: string) => Promise<void>) | null>>;
 }
 
 export const FileManagerContext = createContext<ProviderInterface | null>(null);
