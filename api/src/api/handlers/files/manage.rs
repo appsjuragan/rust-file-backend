@@ -50,6 +50,13 @@ pub async fn create_folder(
     let sanitized_name =
         sanitize_filename(&req.name, &rules).map_err(|e| AppError::BadRequest(e.to_string()))?;
 
+    // F-10: Reject folder names exceeding 255 bytes (UTF-8 safe)
+    if req.name.trim().len() > 255 {
+        return Err(AppError::BadRequest(
+            "Folder name cannot exceed 255 characters".to_string(),
+        ));
+    }
+
     let new_folder = user_files::ActiveModel {
         id: Set(id.clone()),
         user_id: Set(claims.sub),

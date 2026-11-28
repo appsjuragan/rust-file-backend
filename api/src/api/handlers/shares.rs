@@ -275,6 +275,33 @@ pub async fn create_share(
         ));
     }
 
+    // F-3: Reject sharing a locked file
+    let file_to_share = UserFiles::find_by_id(&req.user_file_id)
+        .filter(user_files::Column::UserId.eq(&claims.sub))
+        .filter(user_files::Column::DeletedAt.is_null())
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("File not found".to_string()))?;
+
+    ensure_item_unlocked(&state.db, &file_to_share).await?;
+
+    // Group share: prevent non-members from creating shares targeting a group they don't belong to
+    if req.share_type == "group" {
+        if let Some(ref group_id) = req.shared_with_group_id {
+            let is_member = user_group_members::Entity::find()
+                .filter(user_group_members::Column::UserId.eq(&claims.sub))
+                .filter(user_group_members::Column::GroupId.eq(group_id))
+                .one(&state.db)
+                .await?
+                .is_some();
+            if !is_member {
+                return Err(AppError::Forbidden(
+                    "You are not a member of the target group".to_string(),
+                ));
+            }
+        }
+    }
+
     let expires_at = Utc::now() + chrono::Duration::hours(req.expires_in_hours);
 
     let share = ShareService::create_share(

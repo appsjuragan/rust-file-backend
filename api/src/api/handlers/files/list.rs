@@ -1,5 +1,6 @@
 use crate::api::error::AppError;
 use crate::entities::{prelude::*, *};
+use crate::services::file_service::ensure_item_unlocked;
 use crate::utils::auth::Claims;
 use axum::{
     Extension, Json,
@@ -68,6 +69,15 @@ pub async fn list_files(
         if parent == "root" {
             cond = cond.add(user_files::Column::ParentId.is_null());
         } else {
+            // F-11: Enforce ancestor lock check on the requested parent folder
+            if let Some(parent_folder) = UserFiles::find_by_id(parent)
+                .filter(user_files::Column::UserId.eq(&claims.sub))
+                .filter(user_files::Column::DeletedAt.is_null())
+                .one(&state.db)
+                .await?
+            {
+                ensure_item_unlocked(&state.db, &parent_folder).await?;
+            }
             cond = cond.add(user_files::Column::ParentId.eq(parent));
         }
     } else if query.search.is_none()
