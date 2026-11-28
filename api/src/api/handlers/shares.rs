@@ -286,19 +286,19 @@ pub async fn create_share(
     ensure_item_unlocked(&state.db, &file_to_share).await?;
 
     // Group share: prevent non-members from creating shares targeting a group they don't belong to
-    if req.share_type == "group" {
-        if let Some(ref group_id) = req.shared_with_group_id {
-            let is_member = user_group_members::Entity::find()
-                .filter(user_group_members::Column::UserId.eq(&claims.sub))
-                .filter(user_group_members::Column::GroupId.eq(group_id))
-                .one(&state.db)
-                .await?
-                .is_some();
-            if !is_member {
-                return Err(AppError::Forbidden(
-                    "You are not a member of the target group".to_string(),
-                ));
-            }
+    if req.share_type == "group"
+        && let Some(ref group_id) = req.shared_with_group_id
+    {
+        let is_member = user_group_members::Entity::find()
+            .filter(user_group_members::Column::UserId.eq(&claims.sub))
+            .filter(user_group_members::Column::GroupId.eq(group_id))
+            .one(&state.db)
+            .await?
+            .is_some();
+        if !is_member {
+            return Err(AppError::Forbidden(
+                "You are not a member of the target group".to_string(),
+            ));
         }
     }
 

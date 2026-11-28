@@ -39,6 +39,13 @@ pub async fn create_folder(
 ) -> Result<Json<FileMetadataResponse>, AppError> {
     let id = Uuid::new_v4().to_string();
 
+    // F-10: Reject folder names exceeding 255 bytes before loading rules/sanitizing
+    if req.name.trim().len() > 255 {
+        return Err(AppError::BadRequest(
+            "Folder name cannot exceed 255 characters".to_string(),
+        ));
+    }
+
     let rules = crate::utils::validation::ValidationRules::load(
         &state.db,
         state.config.max_file_size,
@@ -50,12 +57,31 @@ pub async fn create_folder(
     let sanitized_name =
         sanitize_filename(&req.name, &rules).map_err(|e| AppError::BadRequest(e.to_string()))?;
 
-    // F-10: Reject folder names exceeding 255 bytes (UTF-8 safe)
-    if req.name.trim().len() > 255 {
-        return Err(AppError::BadRequest(
-            "Folder name cannot exceed 255 characters".to_string(),
-        ));
-    }
+    let normalized_parent_id = match req.parent_id.as_deref().map(str::trim) {
+        None | Some("") | Some("root") | Some("0") => None,
+        Some(pid) => {
+            if Uuid::parse_str(pid).is_err() {
+                return Err(AppError::BadRequest(
+                    "Invalid parent_id format. Must be a valid UUID.".to_string(),
+                ));
+            }
+            let parent = UserFiles::find_by_id(pid)
+                .filter(user_files::Column::UserId.eq(&claims.sub))
+                .filter(user_files::Column::DeletedAt.is_null())
+                .one(&state.db)
+                .await?
+                .ok_or_else(|| {
+                    AppError::NotFound("Parent folder not found or access denied".to_string())
+                })?;
+            if !parent.is_folder {
+                return Err(AppError::BadRequest(
+                    "Parent ID must refer to a folder, not a file".to_string(),
+                ));
+            }
+            ensure_item_unlocked(&state.db, &parent).await?;
+            Some(pid.to_string())
+        }
+    };
 
     let new_folder = user_files::ActiveModel {
         id: Set(id.clone()),
@@ -63,7 +89,7 @@ pub async fn create_folder(
         storage_file_id: Set(None),
         filename: Set(sanitized_name.clone()),
         is_folder: Set(true),
-        parent_id: Set(req.parent_id.clone()),
+        parent_id: Set(normalized_parent_id),
         created_at: Set(Some(Utc::now())),
         updated_at: Set(Some(Utc::now())),
         is_favorite: Set(false),
@@ -307,6 +333,11 @@ pub async fn rename_item(
     .map_err(|e| AppError::Internal(format!("Failed to load validation rules: {}", e)))?;
 
     let target_filename = if let Some(name) = req.name.clone() {
+        if name.trim().len() > 255 {
+            return Err(AppError::BadRequest(
+                "Name cannot exceed 255 characters".to_string(),
+            ));
+        }
         sanitize_filename(&name, &rules).map_err(|e| AppError::BadRequest(e.to_string()))?
     } else {
         item.filename.clone()

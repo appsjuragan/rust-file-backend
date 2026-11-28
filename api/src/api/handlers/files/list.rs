@@ -1,6 +1,6 @@
 use crate::api::error::AppError;
 use crate::entities::{prelude::*, *};
-use crate::services::file_service::ensure_item_unlocked;
+use crate::services::file_service::{ensure_item_unlocked, has_locked_ancestor};
 use crate::utils::auth::Claims;
 use axum::{
     Extension, Json,
@@ -232,6 +232,14 @@ pub async fn list_files(
 
     let mut result = Vec::new();
     for (user_file, storage_file) in items {
+        // F-11: When listing across folders (search/tags/favorites), hide items inside locked folders
+        if query.parent_id.is_none()
+            && user_file.parent_id.is_some()
+            && has_locked_ancestor(&state.db, &user_file).await?
+        {
+            continue;
+        }
+
         // Fetch tags and metadata for response
         let tags_items = Tags::find()
             .join(sea_orm::JoinType::InnerJoin, tags::Relation::FileTags.def())
@@ -396,15 +404,18 @@ pub async fn folder_tree(
         .all(&state.db)
         .await?;
 
-    let result: Vec<FolderTreeEntry> = folders
-        .into_iter()
-        .map(|f| FolderTreeEntry {
+    let mut result = Vec::with_capacity(folders.len());
+    for f in folders {
+        if f.parent_id.is_some() && has_locked_ancestor(&state.db, &f).await? {
+            continue;
+        }
+        result.push(FolderTreeEntry {
             id: f.id,
             filename: f.filename,
             parent_id: f.parent_id,
             is_system: f.is_system,
-        })
-        .collect();
+        });
+    }
 
     Ok(Json(result))
 }
@@ -431,13 +442,15 @@ pub async fn get_folder_stats(
 ) -> Result<Json<FolderStatsResponse>, AppError> {
     Uuid::parse_str(&id).map_err(|_| AppError::BadRequest("Invalid folder ID".to_string()))?;
 
-    // 1. First ensure the folder exists and belongs to the user
-    UserFiles::find_by_id(id.clone())
+    // 1. First ensure the folder exists, belongs to the user, and is unlocked
+    let folder = UserFiles::find_by_id(id.clone())
         .filter(user_files::Column::UserId.eq(&claims.sub))
         .filter(user_files::Column::DeletedAt.is_null())
         .one(&state.db)
         .await?
         .ok_or(AppError::NotFound("Folder not found".to_string()))?;
+
+    ensure_item_unlocked(&state.db, &folder).await?;
 
     // 2. Fetch all descendants recursively using bound parameters
     let db_backend = state.db.get_database_backend();

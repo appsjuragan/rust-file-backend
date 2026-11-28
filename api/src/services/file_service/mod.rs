@@ -40,18 +40,11 @@ impl FileService {
     }
 }
 
-/// Check if an item or any of its ancestor folders is locked.
-/// Returns `Ok(())` when unlocked, or `AppError::Locked` (HTTP 423) if locked.
-pub async fn ensure_item_unlocked(
+/// Return `true` if any ancestor folder of `item` has `is_locked == true`.
+pub async fn has_locked_ancestor(
     db: &DatabaseConnection,
     item: &user_files::Model,
-) -> Result<(), AppError> {
-    if item.is_locked {
-        return Err(AppError::Locked(
-            "Item is locked. Unlock it first to access.".to_string(),
-        ));
-    }
-
+) -> Result<bool, AppError> {
     let mut current_parent = item.parent_id.clone();
     let mut visited = HashSet::new();
     visited.insert(item.id.clone());
@@ -65,12 +58,31 @@ pub async fn ensure_item_unlocked(
             break;
         };
         if parent.is_locked {
-            return Err(AppError::Locked(
-                "Parent folder is locked. Unlock it first to access.".to_string(),
-            ));
+            return Ok(true);
         }
         current_parent = parent.parent_id;
         depth += 1;
+    }
+
+    Ok(false)
+}
+
+/// Check if an item or any of its ancestor folders is locked.
+/// Returns `Ok(())` when unlocked, or `AppError::Locked` (HTTP 423) if locked.
+pub async fn ensure_item_unlocked(
+    db: &DatabaseConnection,
+    item: &user_files::Model,
+) -> Result<(), AppError> {
+    if item.is_locked {
+        return Err(AppError::Locked(
+            "Item is locked. Unlock it first to access.".to_string(),
+        ));
+    }
+
+    if has_locked_ancestor(db, item).await? {
+        return Err(AppError::Locked(
+            "Parent folder is locked. Unlock it first to access.".to_string(),
+        ));
     }
 
     Ok(())

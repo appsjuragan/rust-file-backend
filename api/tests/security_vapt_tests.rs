@@ -9,7 +9,8 @@ use rust_file_backend::{
     config::SecurityConfig,
     create_app,
     entities::{
-        self, share_links, storage_files, system_settings, user_files, user_settings, users,
+        self, share_links, storage_files, system_settings, user_files, user_group_members,
+        user_groups, user_settings, users,
     },
     services::{
         file_service::FileService,
@@ -1109,4 +1110,189 @@ async fn test_f9_f10_health_headers_and_bounds() {
         .await
         .unwrap();
     assert_eq!(bad_trash.status().as_u16(), 400);
+
+    // F-10: Overlong folder name (>255 chars) must be rejected with 400
+    let long_name = "a".repeat(256);
+    let long_folder = client
+        .post(format!("{}/folders", base))
+        .bearer_auth(&jwt)
+        .json(&json!({ "name": long_name }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(long_folder.status().as_u16(), 400);
+}
+
+#[tokio::test]
+async fn test_f3_f11_retest_share_lock_ancestor_and_group_membership() {
+    let (base, client, state, storage) = setup_test_app().await;
+    let (owner_id, owner_jwt) = seed_user(&state.db, "vaultowner", false).await;
+    let (outsider_id, outsider_jwt) = seed_user(&state.db, "outsider", false).await;
+
+    // Locked folder containing an unlocked subfolder and unlocked child file
+    let locked_folder = seed_folder(&state.db, &owner_id, "Kerjaan", None, true).await;
+    let nested_subfolder = seed_folder(
+        &state.db,
+        &owner_id,
+        "SubVault",
+        Some(&locked_folder),
+        false,
+    )
+    .await;
+    let (child_id, _) = seed_storage_and_file(
+        &state.db,
+        &storage,
+        &owner_id,
+        "child-secret.txt",
+        Some(&nested_subfolder),
+        false,
+    )
+    .await;
+    let (locked_file, _) =
+        seed_storage_and_file(&state.db, &storage, &owner_id, "locked.txt", None, true).await;
+    let (unlocked_file, _) =
+        seed_storage_and_file(&state.db, &storage, &owner_id, "open.txt", None, false).await;
+
+    // F-3: POST /shares on directly locked file -> 423
+    let share_locked = client
+        .post(format!("{}/shares", base))
+        .bearer_auth(&owner_jwt)
+        .json(&json!({
+            "user_file_id": locked_file,
+            "share_type": "public",
+            "permission": "view",
+            "expires_in_hours": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_locked.status().as_u16(), 423);
+
+    // F-11: POST /shares on unlocked descendant inside locked ancestor -> 423
+    let share_child = client
+        .post(format!("{}/shares", base))
+        .bearer_auth(&owner_jwt)
+        .json(&json!({
+            "user_file_id": child_id,
+            "share_type": "public",
+            "permission": "download",
+            "expires_in_hours": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_child.status().as_u16(), 423);
+
+    // F-11: Listing children inside locked folder or nested unlocked subfolder -> 423
+    for folder in [&locked_folder, &nested_subfolder] {
+        let list_resp = client
+            .get(format!("{}/files?parent_id={}", base, folder))
+            .bearer_auth(&owner_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status().as_u16(), 423);
+
+        let stats_resp = client
+            .get(format!("{}/files/{}/stats", base, folder))
+            .bearer_auth(&owner_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stats_resp.status().as_u16(), 423);
+    }
+
+    // F-11: Search must not leak descendants inside locked folder
+    let search_resp = client
+        .get(format!("{}/files?search=child-secret", base))
+        .bearer_auth(&owner_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(search_resp.status().as_u16(), 200);
+    let found: Value = search_resp.json().await.unwrap();
+    assert_eq!(found.as_array().unwrap().len(), 0);
+
+    // F-11: Thumbnail & bulk-download on child of locked folder -> 423
+    let thumb_resp = client
+        .get(format!("{}/files/{}/thumbnail", base, child_id))
+        .bearer_auth(&owner_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(thumb_resp.status().as_u16(), 423);
+
+    let bulk_child = client
+        .post(format!("{}/files/bulk-download", base))
+        .bearer_auth(&owner_jwt)
+        .json(&json!({ "item_ids": [child_id] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bulk_child.status().as_u16(), 423);
+
+    // F-11: Creating folder inside a locked folder -> 423
+    let nested_create = client
+        .post(format!("{}/folders", base))
+        .bearer_auth(&owner_jwt)
+        .json(&json!({ "name": "Intruder", "parent_id": locked_folder }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nested_create.status().as_u16(), 423);
+
+    // Group share membership check: seed a group belonging to outsider
+    let group_id = Uuid::new_v4().to_string();
+    user_groups::ActiveModel {
+        id: Set(group_id.clone()),
+        name: Set("TeamAlpha".to_string()),
+        description: Set(None),
+        created_at: Set(Some(Utc::now())),
+        updated_at: Set(Some(Utc::now())),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    user_group_members::ActiveModel {
+        group_id: Set(group_id.clone()),
+        user_id: Set(outsider_id.clone()),
+        created_at: Set(Some(Utc::now())),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+
+    // Non-member (owner_id) cannot create a group share targeting TeamAlpha -> 403
+    let non_member_share = client
+        .post(format!("{}/shares", base))
+        .bearer_auth(&owner_jwt)
+        .json(&json!({
+            "user_file_id": unlocked_file,
+            "share_type": "group",
+            "shared_with_group_id": group_id,
+            "permission": "view",
+            "expires_in_hours": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_member_share.status().as_u16(), 403);
+
+    // Member (outsider_id) sharing their own file to their own group -> 201
+    let (outsider_file, _) =
+        seed_storage_and_file(&state.db, &storage, &outsider_id, "team.txt", None, false).await;
+    let member_share = client
+        .post(format!("{}/shares", base))
+        .bearer_auth(&outsider_jwt)
+        .json(&json!({
+            "user_file_id": outsider_file,
+            "share_type": "group",
+            "shared_with_group_id": group_id,
+            "permission": "view",
+            "expires_in_hours": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(member_share.status().as_u16(), 201);
 }

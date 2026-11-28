@@ -51,6 +51,14 @@ pub async fn get_delta(
 
     let mut results = Vec::new();
     for file in changed_files {
+        if file.deleted_at.is_none()
+            && file.parent_id.is_some()
+            && crate::services::file_service::has_locked_ancestor(&state.db, &file)
+                .await
+                .unwrap_or(false)
+        {
+            continue;
+        }
         // For deleted files, return_file_metadata might need care if the storage file is gone
         // but since we soft-delete, it should generally be fine for a delta update.
         match return_file_metadata(state.clone(), file).await {
