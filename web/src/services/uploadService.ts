@@ -88,7 +88,7 @@ export const uploadService = {
         total_size,
       }),
     });
-    const { upload_id, chunk_size: serverChunkSize, key } = initRes;
+    const { upload_id, chunk_size: serverChunkSize } = initRes;
 
     // Use the chunk size returned by the server to ensure frontend/backend agreement
     const effectiveChunkSize = serverChunkSize || CHUNK_SIZE;

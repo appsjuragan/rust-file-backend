@@ -45,12 +45,12 @@ pub struct FolderTreeEntry {
 }
 
 #[derive(Deserialize, ToSchema, Validate)]
-
 pub struct PreCheckRequest {
     #[validate(length(min = 32, max = 32, message = "Invalid hash format"))]
     pub full_hash: String,
     #[validate(range(min = 1, message = "File size must be positive"))]
     pub size: i64,
+    #[validate(length(max = 10000, message = "Too many chunk hashes"))]
     pub chunk_hashes: Option<Vec<ChunkHash>>,
 }
 
@@ -68,20 +68,28 @@ pub struct ChunkHash {
     pub hash: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Validate)]
 pub struct ListFilesQuery {
+    #[validate(length(max = 64, message = "Invalid parent_id"))]
     pub parent_id: Option<String>,
+    #[validate(length(max = 256, message = "Search query cannot exceed 256 characters"))]
     pub search: Option<String>,
+    #[validate(length(max = 128, message = "Tags filter cannot exceed 128 characters"))]
     pub tags: Option<String>, // Comma separated
+    #[validate(length(max = 128, message = "Category filter cannot exceed 128 characters"))]
     pub category: Option<String>,
     pub start_date: Option<chrono::DateTime<Utc>>,
     pub end_date: Option<chrono::DateTime<Utc>>,
+    #[validate(range(min = 0, message = "min_size must be non-negative"))]
     pub min_size: Option<i64>,
+    #[validate(range(min = 0, message = "max_size must be non-negative"))]
     pub max_size: Option<i64>,
     pub regex: Option<bool>,
     pub wildcard: Option<bool>,
     pub similarity: Option<bool>,
+    #[validate(range(min = 1, max = 1000, message = "limit must be between 1 and 1000"))]
     pub limit: Option<u64>,
+    #[validate(range(max = 1000000, message = "offset too large"))]
     pub offset: Option<u64>,
     pub is_favorite: Option<bool>,
 }
@@ -97,9 +105,15 @@ pub struct CreateFolderRequest {
     pub parent_id: Option<String>,
 }
 
-#[derive(Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema, Validate)]
 pub struct RenameRequest {
+    #[validate(length(
+        min = 1,
+        max = 255,
+        message = "Filename must be between 1 and 255 characters"
+    ))]
     pub name: Option<String>,
+    #[validate(length(max = 64, message = "Invalid parent_id"))]
     pub parent_id: Option<String>,
 }
 
@@ -128,9 +142,21 @@ pub struct BulkMoveResponse {
 
 #[derive(Deserialize, ToSchema, Validate)]
 pub struct LinkFileRequest {
+    #[validate(length(min = 1, max = 64, message = "Invalid storage_file_id"))]
     pub storage_file_id: String,
+    #[validate(length(
+        min = 1,
+        max = 255,
+        message = "Filename must be between 1 and 255 characters"
+    ))]
     pub filename: String,
+    #[validate(length(max = 64, message = "Invalid parent_id"))]
     pub parent_id: Option<String>,
+    #[validate(range(
+        min = 1,
+        max = 8760,
+        message = "expiration_hours must be between 1 and 8760"
+    ))]
     pub expiration_hours: Option<i64>,
 }
 

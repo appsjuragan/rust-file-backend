@@ -35,6 +35,12 @@ pub async fn pre_check_dedup(
     req.validate()
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
+    if req.size <= 0 {
+        return Err(AppError::BadRequest(
+            "File size must be positive".to_string(),
+        ));
+    }
+
     // 0. Check Quota
     TierService::check_upload_allowed(&state.db, &claims.sub, req.size as u64).await?;
 
@@ -77,6 +83,14 @@ pub async fn link_file(
     Extension(claims): Extension<Claims>,
     Json(req): Json<LinkFileRequest>,
 ) -> Result<Json<UploadResponse>, AppError> {
+    if let Some(hours) = req.expiration_hours
+        && !(1..=8760).contains(&hours)
+    {
+        return Err(AppError::BadRequest(
+            "expiration_hours must be between 1 and 8760".to_string(),
+        ));
+    }
+
     let rules = crate::utils::validation::ValidationRules::load(
         &state.db,
         state.config.max_file_size,
@@ -87,6 +101,19 @@ pub async fn link_file(
 
     let sanitized_filename = crate::utils::validation::sanitize_filename(&req.filename, &rules)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    if let Some(ref pid) = req.parent_id {
+        let parent = UserFiles::find_by_id(pid)
+            .filter(user_files::Column::UserId.eq(&claims.sub))
+            .filter(user_files::Column::DeletedAt.is_null())
+            .one(&state.db)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Parent folder not found".to_string()))?;
+        if !parent.is_folder {
+            return Err(AppError::BadRequest("Parent is not a folder".to_string()));
+        }
+        crate::services::file_service::ensure_item_unlocked(&state.db, &parent).await?;
+    }
 
     let (user_file_id, expires_at) = state
         .file_service
@@ -101,7 +128,7 @@ pub async fn link_file(
 
     Ok(Json(UploadResponse {
         file_id: user_file_id,
-        filename: req.filename,
+        filename: sanitized_filename,
         expires_at,
     }))
 }
@@ -175,7 +202,18 @@ pub async fn upload_file(
                 );
             } else if name == "expiration_hours" {
                 let text = field.text().await.unwrap_or_default();
-                expiration_hours = text.parse().ok();
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && trimmed != "null" {
+                    let parsed = trimmed.parse::<i64>().map_err(|_| {
+                        AppError::BadRequest("Invalid expiration_hours".to_string())
+                    })?;
+                    if !(1..=8760).contains(&parsed) {
+                        return Err(AppError::BadRequest(
+                            "expiration_hours must be between 1 and 8760".to_string(),
+                        ));
+                    }
+                    expiration_hours = Some(parsed);
+                }
             } else if name == "parent_id" {
                 let text = field.text().await.unwrap_or_default();
                 if !text.is_empty() && text != "null" {
@@ -189,8 +227,22 @@ pub async fn upload_file(
 
         let staged = staged_file.ok_or(AppError::BadRequest("No file provided".to_string()))?;
 
+        if let Some(ref pid) = parent_id {
+            let parent = UserFiles::find_by_id(pid)
+                .filter(user_files::Column::UserId.eq(&claims.sub))
+                .filter(user_files::Column::DeletedAt.is_null())
+                .one(&state.db)
+                .await?
+                .ok_or_else(|| AppError::NotFound("Parent folder not found".to_string()))?;
+            if !parent.is_folder {
+                return Err(AppError::BadRequest("Parent is not a folder".to_string()));
+            }
+            crate::services::file_service::ensure_item_unlocked(&state.db, &parent).await?;
+        }
+
         // 3.5 Check Quota
-        TierService::check_upload_allowed(&state.db, &claims.sub, staged.size.max(0) as u64).await?;
+        TierService::check_upload_allowed(&state.db, &claims.sub, staged.size.max(0) as u64)
+            .await?;
 
         // 4. Process Upload
         let (user_file_id, expires_at) = state

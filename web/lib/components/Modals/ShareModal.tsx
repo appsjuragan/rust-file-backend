@@ -111,7 +111,7 @@ const ShareModal: React.FC<ShareModalProps> = ({
   useEffect(() => {
     if (shareTargetType !== "user") return;
     const delayDebounceFn = setTimeout(() => {
-      if (userQuery.trim().length >= 1) {
+      if (userQuery.trim().length >= 2) {
         setIsSearchingUsers(true);
         import("../../../src/services/fileService").then((mod) => {
           mod.fileService

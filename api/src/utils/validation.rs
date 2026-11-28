@@ -111,13 +111,19 @@ pub fn validate_mime_type(content_type: &str, rules: &ValidationRules) -> Result
 /// Sanitizes filename to prevent path traversal and injection attacks
 /// Returns the sanitized filename or an error if the name is invalid
 pub fn sanitize_filename(filename: &str, rules: &ValidationRules) -> Result<String> {
-    // Get only the filename component (remove any path)
-    let name = Path::new(filename)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
+    // Reject explicit parent-only or root segments regardless of OS path separator rules
+    let trimmed = filename.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err(anyhow!(ValidationError {
+            code: "INVALID_FILENAME",
+            message: "Filename cannot be empty or relative path segment".to_string(),
+        }));
+    }
 
-    if name.is_empty() {
+    // Extract the final path component across both POSIX ('/') and Windows ('\') separators
+    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
+
+    if name.is_empty() || name == "." || name == ".." {
         return Err(anyhow!(ValidationError {
             code: "INVALID_FILENAME",
             message: "Filename cannot be empty".to_string(),

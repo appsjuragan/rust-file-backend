@@ -158,6 +158,8 @@ async fn main() -> anyhow::Result<()> {
 
         let captchas: Arc<DashMap<String, CaptchaChallenge>> = Arc::new(DashMap::new());
         let cooldowns: Arc<DashMap<String, CooldownEntry>> = Arc::new(DashMap::new());
+        let download_tickets: Arc<DashMap<String, rust_file_backend::DownloadTicket>> =
+            Arc::new(DashMap::new());
 
         let state = AppState {
             db: db.clone(),
@@ -166,21 +168,24 @@ async fn main() -> anyhow::Result<()> {
             file_service,
             upload_service,
             config: security_config.clone(),
-            download_tickets: Arc::new(DashMap::new()),
+            download_tickets: download_tickets.clone(),
             captchas: captchas.clone(),
             cooldowns: cooldowns.clone(),
             device_auth_sessions: Arc::new(DashMap::new()),
         };
 
-        // Spawn periodic cleanup task for expired CAPTCHAs and stale cooldowns
+        // Spawn periodic cleanup task for expired CAPTCHAs, stale cooldowns, and expired tickets
         {
             let cleanup_captchas = captchas.clone();
             let cleanup_cooldowns = cooldowns.clone();
+            let cleanup_tickets = download_tickets.clone();
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
                 loop {
                     interval.tick().await;
                     cleanup_expired(&cleanup_captchas, &cleanup_cooldowns);
+                    let now = chrono::Utc::now();
+                    cleanup_tickets.retain(|_, t| t.expires_at > now);
                 }
             });
         }

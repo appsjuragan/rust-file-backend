@@ -120,7 +120,11 @@ const TextEditorModal: React.FC<TextEditorModalProps> = ({
                 const urlToUse = res.url;
                 if (!urlToUse) throw new Error("No download URL available");
 
-                const response = await fetch(urlToUse);
+                const token = localStorage.getItem("token");
+                const response = await fetch(urlToUse, {
+                    credentials: "include",
+                    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+                });
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 const text = await response.text();
                 setContent(text);

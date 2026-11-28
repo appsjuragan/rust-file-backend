@@ -14,6 +14,8 @@ use sea_orm::{
 
 use serde::Serialize;
 use utoipa::ToSchema;
+use uuid::Uuid;
+use validator::Validate;
 
 use super::types::*;
 
@@ -45,12 +47,24 @@ pub async fn list_files(
     Extension(claims): Extension<Claims>,
     Query(query): Query<ListFilesQuery>,
 ) -> Result<Json<Vec<FileMetadataResponse>>, AppError> {
+    query
+        .validate()
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    if let (Some(min), Some(max)) = (query.min_size, query.max_size)
+        && min > max
+    {
+        return Err(AppError::BadRequest(
+            "min_size cannot be greater than max_size".to_string(),
+        ));
+    }
+
     let mut cond = Condition::all()
         .add(user_files::Column::UserId.eq(&claims.sub))
         .add(user_files::Column::DeletedAt.is_null()); // Exclude soft-deleted items
 
     // Basic filters
-    if let Some(parent) = query.parent_id {
+    if let Some(ref parent) = query.parent_id {
         if parent == "root" {
             cond = cond.add(user_files::Column::ParentId.is_null());
         } else {
@@ -68,18 +82,25 @@ pub async fn list_files(
         cond = cond.add(user_files::Column::IsFavorite.eq(fav));
     }
 
+    let mut sqlite_regex: Option<regex::Regex> = None;
     if let Some(ref search) = query.search {
         if query.regex.unwrap_or(false) {
-            // Postgres: ~ , SQLite: REGEXP
-            let op = if state.db.get_database_backend() == sea_orm::DatabaseBackend::Postgres {
-                "~*" // Case-insensitive regex
+            let compiled = regex::RegexBuilder::new(search)
+                .size_limit(64 * 1024)
+                .case_insensitive(true)
+                .build()
+                .map_err(|_| {
+                    AppError::BadRequest("Invalid regular expression pattern".to_string())
+                })?;
+
+            if state.db.get_database_backend() == sea_orm::DatabaseBackend::Postgres {
+                cond = cond.add(
+                    Expr::col(user_files::Column::Filename)
+                        .binary(sea_orm::sea_query::BinOper::Custom("~*"), Expr::val(search)),
+                );
             } else {
-                "REGEXP"
-            };
-            cond = cond.add(
-                Expr::col(user_files::Column::Filename)
-                    .binary(sea_orm::sea_query::BinOper::Custom(op), Expr::val(search)),
-            );
+                sqlite_regex = Some(compiled);
+            }
         } else if query.wildcard.unwrap_or(false) {
             // Use LIKE with the search string as is (user provides % or *)
             let pattern = search.replace('*', "%").replace('?', "_");
@@ -156,24 +177,48 @@ pub async fn list_files(
                     [sea_orm::Value::from(q)],
                 ));
             }
-            select = select.limit(query.limit.unwrap_or(15));
-            if let Some(offset) = query.offset {
-                select = select.offset(offset);
+            if sqlite_regex.is_none() {
+                select = select.limit(query.limit.unwrap_or(15));
+                if let Some(offset) = query.offset {
+                    select = select.offset(offset);
+                }
             }
         } else {
             select = select.order_by_desc(user_files::Column::CreatedAt);
         }
     } else {
         select = select.order_by_desc(user_files::Column::CreatedAt);
-        if let Some(limit) = query.limit {
-            select = select.limit(limit);
-        }
-        if let Some(offset) = query.offset {
-            select = select.offset(offset);
+        if sqlite_regex.is_none() {
+            if let Some(limit) = query.limit {
+                select = select.limit(limit);
+            }
+            if let Some(offset) = query.offset {
+                select = select.offset(offset);
+            }
         }
     }
 
-    let items = select.all(&state.db).await?;
+    let mut items = select.all(&state.db).await.map_err(|e| {
+        if query.regex.unwrap_or(false) {
+            let msg = e.to_string().to_lowercase();
+            if msg.contains("regular expression") || msg.contains("regexp") {
+                return AppError::BadRequest("Invalid regular expression pattern".to_string());
+            }
+        }
+        AppError::Database(e)
+    })?;
+
+    if let Some(ref re) = sqlite_regex {
+        items.retain(|(uf, _)| re.is_match(&uf.filename));
+        if let Some(offset) = query.offset {
+            items = items.into_iter().skip(offset as usize).collect();
+        }
+        if let Some(limit) = query.limit {
+            items.truncate(limit as usize);
+        } else if query.similarity.unwrap_or(false) {
+            items.truncate(15);
+        }
+    }
 
     let mut result = Vec::new();
     for (user_file, storage_file) in items {
@@ -374,6 +419,8 @@ pub async fn get_folder_stats(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<FolderStatsResponse>, AppError> {
+    Uuid::parse_str(&id).map_err(|_| AppError::BadRequest("Invalid folder ID".to_string()))?;
+
     // 1. First ensure the folder exists and belongs to the user
     UserFiles::find_by_id(id.clone())
         .filter(user_files::Column::UserId.eq(&claims.sub))
@@ -382,24 +429,23 @@ pub async fn get_folder_stats(
         .await?
         .ok_or(AppError::NotFound("Folder not found".to_string()))?;
 
-    // 2. Fetch all descendants recursively to calculate stats
-    // We use a recursive query (CTE) to find all items that have the given ID as an ancestor
-
+    // 2. Fetch all descendants recursively using bound parameters
     let db_backend = state.db.get_database_backend();
-    let sql = if db_backend == sea_orm::DatabaseBackend::Postgres {
-        format!(
+    let stmt = if db_backend == sea_orm::DatabaseBackend::Postgres {
+        sea_orm::Statement::from_sql_and_values(
+            db_backend,
             r#"
             WITH RECURSIVE descendants AS (
                 SELECT id, is_folder, storage_file_id
                 FROM user_files
-                WHERE parent_id = '{}' AND user_id = '{}' AND deleted_at IS NULL
+                WHERE parent_id = $1 AND user_id = $2 AND deleted_at IS NULL
                 UNION ALL
                 SELECT u.id, u.is_folder, u.storage_file_id
                 FROM user_files u
                 INNER JOIN descendants d ON u.parent_id = d.id
-                WHERE u.user_id = '{}' AND u.deleted_at IS NULL
+                WHERE u.user_id = $2 AND u.deleted_at IS NULL
             )
-            SELECT 
+            SELECT
                 COUNT(*) as total_items,
                 COALESCE(SUM(s.size), 0)::bigint as total_size,
                 COUNT(*) FILTER (WHERE descendants.is_folder = false) as file_count,
@@ -407,23 +453,23 @@ pub async fn get_folder_stats(
             FROM descendants
             LEFT JOIN storage_files s ON descendants.storage_file_id = s.id
             "#,
-            id, claims.sub, claims.sub
+            [id.into(), claims.sub.clone().into()],
         )
     } else {
-        // SQLite
-        format!(
+        sea_orm::Statement::from_sql_and_values(
+            db_backend,
             r#"
             WITH RECURSIVE descendants AS (
                 SELECT id, is_folder, storage_file_id
                 FROM user_files
-                WHERE parent_id = '{}' AND user_id = '{}' AND deleted_at IS NULL
+                WHERE parent_id = ? AND user_id = ? AND deleted_at IS NULL
                 UNION ALL
                 SELECT u.id, u.is_folder, u.storage_file_id
                 FROM user_files u
                 INNER JOIN descendants d ON u.parent_id = d.id
-                WHERE u.user_id = '{}' AND u.deleted_at IS NULL
+                WHERE u.user_id = ? AND u.deleted_at IS NULL
             )
-            SELECT 
+            SELECT
                 COUNT(*) as total_items,
                 CAST(COALESCE(SUM(s.size), 0) AS INTEGER) as total_size,
                 COALESCE(SUM(CASE WHEN descendants.is_folder = 0 THEN 1 ELSE 0 END), 0) as file_count,
@@ -431,18 +477,18 @@ pub async fn get_folder_stats(
             FROM descendants
             LEFT JOIN storage_files s ON descendants.storage_file_id = s.id
             "#,
-            id, claims.sub, claims.sub
+            [
+                id.into(),
+                claims.sub.clone().into(),
+                claims.sub.clone().into(),
+            ],
         )
     };
 
-    let query_res = state
-        .db
-        .query_one(sea_orm::Statement::from_string(db_backend, sql))
-        .await
-        .map_err(|e| {
-            tracing::error!("Stats query error for user {}: {}", claims.sub, e);
-            AppError::Internal(e.to_string())
-        })?;
+    let query_res = state.db.query_one(stmt).await.map_err(|e| {
+        tracing::error!("Stats query error for user {}: {}", claims.sub, e);
+        AppError::Internal(e.to_string())
+    })?;
 
     if let Some(res) = query_res {
         let total_items = res.try_get::<i64>("", "total_items").unwrap_or(0);

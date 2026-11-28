@@ -10,7 +10,10 @@ pub struct QuotaInfo {
 }
 
 impl TierService {
-    pub async fn get_user_quota(db: &DatabaseConnection, user_id: &str) -> Result<QuotaInfo, AppError> {
+    pub async fn get_user_quota(
+        db: &DatabaseConnection,
+        user_id: &str,
+    ) -> Result<QuotaInfo, AppError> {
         let user = Users::find_by_id(user_id)
             .one(db)
             .await?
@@ -18,7 +21,7 @@ impl TierService {
 
         if user.is_admin {
             return Ok(QuotaInfo {
-                total_size_limit: -1,     // unlimited
+                total_size_limit: -1,    // unlimited
                 bandwidth_limit_bps: -1, // unlimited
             });
         }
@@ -56,12 +59,13 @@ impl TierService {
             return Ok(());
         }
 
-        let facts = UserFileFacts::find_by_id(user_id)
+        let used_size = UserFileFacts::find_by_id(user_id)
             .one(db)
             .await?
-            .ok_or_else(|| AppError::Internal("User file facts not found".to_string()))?;
+            .map(|f| f.total_size)
+            .unwrap_or(0);
 
-        if facts.total_size + (new_file_size as i64) > quota.total_size_limit {
+        if used_size + (new_file_size as i64) > quota.total_size_limit {
             return Err(AppError::BadRequest("Storage quota exceeded".to_string()));
         }
 

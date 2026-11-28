@@ -1041,8 +1041,12 @@ export const ReactFileManager = ({
               } else if (pinModalMode === "unlock" || pinModalMode === "access") {
                 await fileService.unlockItem(pinModalFile.id, pin);
                 if (pinModalMode === "access") {
-                  setPreviewFile(pinModalFile);
-                  setPreviewVisible(true);
+                  if (pinModalFile.isDir) {
+                    setCurrentFolder(pinModalFile.id);
+                  } else {
+                    setPreviewFile(pinModalFile);
+                    setPreviewVisible(true);
+                  }
                 }
               }
             }

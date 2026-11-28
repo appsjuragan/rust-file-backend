@@ -1,6 +1,8 @@
 use crate::api::error::AppError;
+use crate::api::handlers::captcha::{check_rate_limit, clear_cooldown, record_secret_failure};
 use crate::entities::{prelude::*, *};
 use crate::utils::auth::Claims;
+use crate::utils::hash::{hash_pin, verify_pin};
 use axum::{Extension, Json, extract::State};
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
@@ -106,6 +108,28 @@ pub async fn update_settings(
     Extension(claims): Extension<Claims>,
     Json(req): Json<UpdateUserSettingsRequest>,
 ) -> Result<Json<UserSettingsResponse>, AppError> {
+    if let Some(ref theme) = req.theme
+        && !matches!(theme.as_str(), "dark" | "light" | "system")
+    {
+        return Err(AppError::BadRequest(
+            "Invalid theme: must be 'dark', 'light', or 'system'".to_string(),
+        ));
+    }
+    if let Some(ref view_style) = req.view_style
+        && !matches!(view_style.as_str(), "list" | "grid" | "icons")
+    {
+        return Err(AppError::BadRequest(
+            "Invalid view_style: must be 'list', 'grid', or 'icons'".to_string(),
+        ));
+    }
+    if let Some(days) = req.trash_cleanup_days
+        && !(0..=3650).contains(&days)
+    {
+        return Err(AppError::BadRequest(
+            "trash_cleanup_days must be between 0 and 3650".to_string(),
+        ));
+    }
+
     let settings = UserSettings::find_by_id(claims.sub.clone())
         .one(&state.db)
         .await?;
@@ -195,28 +219,41 @@ pub async fn set_lock_passphrase(
         new_settings.insert(&state.db).await?
     };
 
-    // 1. If current passphrase exists, verify it
+    // 1. If current passphrase exists, verify with rate limiting & Argon2id/constant-time fallback
+    let rl_key = format!("pin_attempt:{}", claims.sub);
     if let Some(ref existing_hash) = settings.lock_passphrase {
+        check_rate_limit(&state.cooldowns, &rl_key)?;
         let current_p = req.current_passphrase.ok_or_else(|| {
             AppError::Forbidden("Current passphrase required to change lock".to_string())
         })?;
-        let current_hash = crate::utils::hash::calculate_hash(current_p.as_bytes());
-        if *existing_hash != current_hash {
-            return Err(AppError::Forbidden("Current passphrase incorrect".to_string()));
+        if current_p.len() > 128 {
+            return Err(AppError::BadRequest(
+                "Current passphrase is too long".to_string(),
+            ));
         }
+        let (valid, _) = verify_pin(&current_p, existing_hash);
+        if !valid {
+            record_secret_failure(&state.cooldowns, &rl_key);
+            return Err(AppError::Forbidden(
+                "Current passphrase incorrect".to_string(),
+            ));
+        }
+        clear_cooldown(&state.cooldowns, &rl_key);
     }
 
     // 2. Allow clearing it if the request is empty
     let new_hash = if req.passphrase.is_empty() {
         None
     } else {
-        // Validate 6 digits
-        if req.passphrase.len() != 6 || !req.passphrase.chars().all(|c| c.is_ascii_digit()) {
+        if !(6..=128).contains(&req.passphrase.len()) {
             return Err(AppError::BadRequest(
-                "Passphrase must be exactly 6 digits".to_string(),
+                "Passphrase must be between 6 and 128 characters".to_string(),
             ));
         }
-        Some(crate::utils::hash::calculate_hash(req.passphrase.as_bytes()))
+        Some(
+            hash_pin(&req.passphrase)
+                .map_err(|e| AppError::Internal(format!("Failed to hash passphrase: {}", e)))?,
+        )
     };
 
     // 3. Set new hash

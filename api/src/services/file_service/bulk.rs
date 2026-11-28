@@ -22,6 +22,22 @@ impl FileService {
         let txn = self.db.begin().await.map_err(AppError::Database)?;
         let mut moved_count = 0;
 
+        if let Some(ref pid) = new_parent_id {
+            let parent = UserFiles::find_by_id(pid)
+                .filter(user_files::Column::UserId.eq(user_id))
+                .filter(user_files::Column::DeletedAt.is_null())
+                .one(&txn)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?
+                .ok_or_else(|| AppError::NotFound("Destination folder not found".to_string()))?;
+            if !parent.is_folder {
+                return Err(AppError::BadRequest(
+                    "Destination is not a folder".to_string(),
+                ));
+            }
+            super::ensure_item_unlocked(&self.db, &parent).await?;
+        }
+
         for id in item_ids {
             // Reusing the logic from rename_item but in a bulk context
             let item = UserFiles::find_by_id(&id)
@@ -38,8 +54,8 @@ impl FileService {
                 }
             }
 
-            // 🛡 Protection: Cannot move locked items
-            if item.is_locked {
+            // Protection: Cannot move locked items or children of locked folders
+            if item.is_locked || super::ensure_item_unlocked(&self.db, &item).await.is_err() {
                 continue; // Skip locked items in bulk move
             }
 
@@ -80,13 +96,34 @@ impl FileService {
         let txn = self.db.begin().await.map_err(AppError::Database)?;
         let mut copied_count = 0;
 
+        if let Some(ref pid) = new_parent_id {
+            let parent = UserFiles::find_by_id(pid)
+                .filter(user_files::Column::UserId.eq(user_id))
+                .filter(user_files::Column::DeletedAt.is_null())
+                .one(&txn)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?
+                .ok_or_else(|| AppError::NotFound("Destination folder not found".to_string()))?;
+            if !parent.is_folder {
+                return Err(AppError::BadRequest(
+                    "Destination is not a folder".to_string(),
+                ));
+            }
+            super::ensure_item_unlocked(&self.db, &parent).await?;
+        }
+
         for id in item_ids {
             let item = UserFiles::find_by_id(&id)
                 .filter(user_files::Column::UserId.eq(user_id))
+                .filter(user_files::Column::DeletedAt.is_null())
                 .one(&txn)
                 .await
                 .map_err(|e| AppError::Internal(e.to_string()))?
                 .ok_or_else(|| AppError::NotFound(format!("Item {} not found", id)))?;
+
+            if item.is_locked || super::ensure_item_unlocked(&self.db, &item).await.is_err() {
+                continue;
+            }
 
             let new_filename = if item.is_folder {
                 format!("{} - Copy", item.filename)
@@ -137,6 +174,10 @@ impl FileService {
         target_parent_id: Option<String>,
         new_name: Option<String>,
     ) -> Result<(), AppError> {
+        if item.is_locked {
+            return Ok(());
+        }
+
         let new_id = Uuid::new_v4().to_string();
 
         // 1. Clone the item record

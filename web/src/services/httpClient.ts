@@ -30,6 +30,7 @@ export async function request(endpoint: string, options: RequestOptions = {}) {
 
   const res = await fetch(`${API_URL}${endpoint}`, {
     ...options,
+    credentials: options.credentials ?? "include",
     headers,
   });
 

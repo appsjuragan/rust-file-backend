@@ -158,7 +158,8 @@ export function useDashboardData() {
             const activePermission = sharedItem.permission || null;
             setCurrentShareToken(activeShareToken);
             setCurrentSharePermission(activePermission);
-            data = await fileService.listSharedFolder(activeShareToken);
+            const shareRes = await fileService.listSharedFolder(activeShareToken);
+            data = Array.isArray(shareRes) ? shareRes : [];
           } else {
             // Check if we're already inside a shared tree (token from state)
             const parentInFs = fsRef.current.find((f) => f.id === effectiveParentId);

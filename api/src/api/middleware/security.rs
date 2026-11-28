@@ -10,8 +10,17 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
             .unwrap();
     }
 
+    let is_docs =
+        req.uri().path().starts_with("/swagger-ui") || req.uri().path().starts_with("/api-docs");
+
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
+
+    // Clickjacking defense
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("SAMEORIGIN"),
+    );
 
     // HSTS: 1 year, include subdomains
     headers.insert(
@@ -19,11 +28,15 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
         header::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
     );
 
-    // Content Security Policy for API (OWASP recommendation)
-    // frame-ancestors 'self' http://localhost:* http://127.0.0.1:*; allows the frontend to frame the backend (e.g. for PDF previews)
+    // Content Security Policy: strict for API JSON responses, permissive only for Swagger docs
+    let csp_value = if is_docs {
+        "default-src 'self' 'unsafe-inline' 'unsafe-eval'; img-src 'self' data:; frame-ancestors 'self'"
+    } else {
+        "default-src 'self'; frame-ancestors 'self'"
+    };
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        header::HeaderValue::from_static("default-src * 'unsafe-inline' 'unsafe-eval' data: blob:; frame-src * data: blob:; object-src * data: blob:; frame-ancestors *;"),
+        header::HeaderValue::from_static(csp_value),
     );
 
     // Referrer Policy
@@ -32,7 +45,7 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
         header::HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
 
-    // Permissions Policy (formerly Feature-Policy)
+    // Permissions Policy
     headers.insert(
         header::HeaderName::from_static("permissions-policy"),
         header::HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=()"),
@@ -53,7 +66,7 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
     // Site Isolation
     headers.insert(
         header::HeaderName::from_static("cross-origin-resource-policy"),
-        header::HeaderValue::from_static("cross-origin"),
+        header::HeaderValue::from_static("same-site"),
     );
 
     // Suppress fingerprinting
@@ -62,20 +75,18 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
         header::HeaderValue::from_static("rust-file-backend"),
     );
 
-    // Cache-Control for sensitive content
+    // Cache-Control / Pragma / Expires only when handler did not set explicit Cache-Control
     if !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(
             header::CACHE_CONTROL,
             header::HeaderValue::from_static("no-cache, no-store, must-revalidate"),
         );
-    }
-
-    if !headers.contains_key(header::PRAGMA) {
-        headers.insert(header::PRAGMA, header::HeaderValue::from_static("no-cache"));
-    }
-
-    if !headers.contains_key(header::EXPIRES) {
-        headers.insert(header::EXPIRES, header::HeaderValue::from_static("0"));
+        if !headers.contains_key(header::PRAGMA) {
+            headers.insert(header::PRAGMA, header::HeaderValue::from_static("no-cache"));
+        }
+        if !headers.contains_key(header::EXPIRES) {
+            headers.insert(header::EXPIRES, header::HeaderValue::from_static("0"));
+        }
     }
 
     response

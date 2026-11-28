@@ -159,6 +159,18 @@ const PdfViewer: React.FC<PdfViewerProps> = ({
         );
     }
 
+    const pdfFile = React.useMemo(() => {
+        if (!url) return null;
+        const token = localStorage.getItem("token");
+        return {
+            url,
+            withCredentials: true,
+            httpHeaders: token ? { Authorization: `Bearer ${token}` } : undefined,
+            disableRange: true,
+            disableStream: true,
+        };
+    }, [url]);
+
     return (
         <div
             className={`rfm-pdf-viewer ${className}`}
@@ -272,7 +284,7 @@ const PdfViewer: React.FC<PdfViewerProps> = ({
                     </div>
                 )}
                 <Document
-                    file={url}
+                    file={pdfFile}
                     onLoadSuccess={onDocumentLoadSuccess}
                     onLoadError={onDocumentLoadError}
                     onPassword={onPassword}

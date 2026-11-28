@@ -1,9 +1,11 @@
 use crate::api::error::AppError;
 use crate::services::audit::{AuditEventType, AuditService};
-use crate::utils::auth::Claims;
+use crate::utils::auth::{AUTH_COOKIE_NAME, Claims, build_http_only_cookie};
 use axum::{
     Extension, Json,
     extract::{Path, State},
+    http::{HeaderMap, header},
+    response::IntoResponse,
 };
 
 use super::types::*;
@@ -162,10 +164,11 @@ pub async fn bulk_download(
 pub async fn get_archive_status(
     State(state): State<crate::AppState>,
     Extension(claims): Extension<Claims>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<ArchiveStatusResponse>, AppError> {
+) -> Result<impl IntoResponse, AppError> {
     // Basic format validation
-    if id.len() != 36 {
+    if id.len() != 36 || uuid::Uuid::parse_str(&id).is_err() {
         return Err(AppError::BadRequest(
             "Invalid archive ID format".to_string(),
         ));
@@ -174,13 +177,33 @@ pub async fn get_archive_status(
         .file_service
         .get_archive_status(&claims.sub, &id)
         .await?;
+    let mut resp_headers = HeaderMap::new();
     if status.status == "ready" {
         let ticket = uuid::Uuid::new_v4().to_string();
-        let expiry = chrono::Utc::now() + chrono::Duration::hours(12);
-        state
-            .download_tickets
-            .insert(ticket.clone(), (format!("archive_{}", id), expiry, None::<i64>));
+        let expiry = chrono::Utc::now() + chrono::Duration::minutes(5);
+        state.download_tickets.insert(
+            ticket.clone(),
+            crate::DownloadTicket {
+                file_id: format!("archive_{}", id),
+                user_id: claims.sub.clone(),
+                expires_at: expiry,
+                bandwidth_limit: None,
+                is_archive: true,
+            },
+        );
         status.url = Some(format!("/api/download/{}", ticket));
+
+        if let Some(bearer) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.strip_prefix("Bearer "))
+        {
+            let cookie =
+                build_http_only_cookie(AUTH_COOKIE_NAME, bearer.trim(), 86400, Some(&headers));
+            if let Ok(hv) = axum::http::HeaderValue::from_str(&cookie) {
+                resp_headers.insert(header::SET_COOKIE, hv);
+            }
+        }
     }
-    Ok(Json(status))
+    Ok((resp_headers, Json(status)))
 }

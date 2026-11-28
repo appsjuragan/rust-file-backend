@@ -1,6 +1,9 @@
 use crate::api::error::AppError;
 use crate::entities::{prelude::*, user_file_facts, users};
-use crate::utils::auth::Claims;
+use crate::utils::auth::{
+    AUTH_COOKIE_NAME, Claims, build_signed_avatar_url, extract_bearer_or_cookie, validate_jwt,
+    verify_avatar_signature,
+};
 use argon2::{
     Argon2,
     password_hash::{PasswordHasher, SaltString, rand_core::OsRng},
@@ -8,14 +11,56 @@ use argon2::{
 use axum::{
     Extension, Json,
     extract::{Multipart, Path, Query, State},
+    http::{HeaderMap, header},
     response::IntoResponse,
 };
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use uuid::Uuid;
 use validator::Validate;
 
 use chrono::Utc;
+
+const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
+
+fn format_user_avatar_url(
+    user_id: &str,
+    stored_url: Option<String>,
+    jwt_secret: &str,
+) -> Option<String> {
+    stored_url.map(|url| {
+        if url.starts_with("/users/") {
+            let tag = url
+                .split('?')
+                .nth(1)
+                .and_then(|qs| qs.split('&').find_map(|pair| pair.strip_prefix("t=")));
+            build_signed_avatar_url(user_id, tag, jwt_secret)
+        } else {
+            url
+        }
+    })
+}
+
+fn is_valid_image_magic(data: &[u8]) -> bool {
+    // JPEG: FF D8 FF
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return true;
+    }
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if data.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return true;
+    }
+    // GIF: GIF87a or GIF89a
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return true;
+    }
+    // WebP: RIFF....WEBP
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return true;
+    }
+    false
+}
 
 #[derive(Serialize, ToSchema, Deserialize)]
 pub struct UserProfileResponse {
@@ -29,11 +74,18 @@ pub struct UserProfileResponse {
 
 #[derive(Deserialize, ToSchema, Validate)]
 pub struct UpdateProfileRequest {
-    #[validate(email(message = "Invalid email format"))]
+    #[validate(
+        email(message = "Invalid email format"),
+        length(max = 254, message = "Email cannot exceed 254 characters")
+    )]
     pub email: Option<String>,
     #[validate(length(min = 1, max = 100))]
     pub name: Option<String>,
-    #[validate(length(min = 8, message = "Password must be at least 8 characters"))]
+    #[validate(length(
+        min = 8,
+        max = 128,
+        message = "Password must be between 8 and 128 characters"
+    ))]
     pub password: Option<String>,
 }
 
@@ -63,13 +115,7 @@ pub async fn get_profile(
         .map_err(|e| AppError::Internal(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
-    let avatar_url = user.avatar_url.map(|url| {
-        if url.starts_with("/users/me/avatar") {
-            format!("/users/avatar/{}", user.id)
-        } else {
-            url
-        }
-    });
+    let avatar_url = format_user_avatar_url(&user.id, user.avatar_url, &state.config.jwt_secret);
 
     Ok(Json(UserProfileResponse {
         id: user.id,
@@ -134,13 +180,8 @@ pub async fn update_profile(
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
-    let avatar_url = updated.avatar_url.map(|url| {
-        if url.starts_with("/users/me/avatar") {
-            format!("/users/avatar/{}", updated.id)
-        } else {
-            url
-        }
-    });
+    let avatar_url =
+        format_user_avatar_url(&updated.id, updated.avatar_url, &state.config.jwt_secret);
 
     Ok(Json(UserProfileResponse {
         id: updated.id,
@@ -158,6 +199,7 @@ pub async fn update_profile(
     request_body(content = Object, description = "Avatar image file", content_type = "multipart/form-data"),
     responses(
         (status = 200, description = "Avatar uploaded successfully", body = AvatarResponse),
+        (status = 400, description = "Invalid image file"),
         (status = 401, description = "Unauthorized")
     ),
     security(
@@ -179,10 +221,23 @@ pub async fn upload_avatar(
     let data = field
         .bytes()
         .await
-        .map_err(|e| AppError::Internal(e.to_string()))?
+        .map_err(|e| AppError::BadRequest(e.to_string()))?
         .to_vec();
 
-    // Store in MinIO under avatars/ folder - always use .jpg since frontend sends JPEG
+    if data.is_empty() || data.len() > MAX_AVATAR_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "Avatar size must be between 1 byte and {} MB",
+            MAX_AVATAR_BYTES / (1024 * 1024)
+        )));
+    }
+
+    if !is_valid_image_magic(&data) {
+        return Err(AppError::BadRequest(
+            "Invalid image format (only JPEG, PNG, GIF, or WebP are allowed)".to_string(),
+        ));
+    }
+
+    // Store in MinIO under avatars/ folder
     let storage_key = format!("avatars/{}.jpg", claims.sub);
 
     state
@@ -191,7 +246,7 @@ pub async fn upload_avatar(
         .await
         .map_err(|e| AppError::Internal(format!("Failed to upload avatar: {}", e)))?;
 
-    // Update user avatar_url
+    // Update user avatar_url (store base cache-busted path, return signed URL)
     let user = Users::find_by_id(&claims.sub)
         .one(&state.db)
         .await
@@ -199,14 +254,18 @@ pub async fn upload_avatar(
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
     let mut active: users::ActiveModel = user.into();
-    let avatar_url = format!("/users/avatar/{}?t={}", claims.sub, uuid::Uuid::new_v4()); // Cache busting URL
-    active.avatar_url = Set(Some(avatar_url.clone()));
+    let cache_tag = Uuid::new_v4().to_string();
+    let stored_url = format!("/users/avatar/{}?t={}", claims.sub, cache_tag);
+    active.avatar_url = Set(Some(stored_url));
     active
         .update(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
-    Ok(Json(AvatarResponse { url: avatar_url }))
+    let signed_url =
+        build_signed_avatar_url(&claims.sub, Some(&cache_tag), &state.config.jwt_secret);
+
+    Ok(Json(AvatarResponse { url: signed_url }))
 }
 
 #[utoipa::path(
@@ -214,14 +273,55 @@ pub async fn upload_avatar(
     path = "/users/avatar/{user_id}",
     responses(
         (status = 200, description = "Avatar image"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden"),
         (status = 404, description = "Avatar not found")
     )
 )]
 pub async fn get_avatar(
     Path(user_id): Path<String>,
     State(state): State<crate::AppState>,
-    Query(_params): Query<std::collections::HashMap<String, String>>, // For cache busting
+    headers: HeaderMap,
+    Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<impl IntoResponse, AppError> {
+    if Uuid::parse_str(&user_id).is_err() {
+        return Err(AppError::BadRequest("Invalid user ID".to_string()));
+    }
+
+    let sig_valid = params
+        .get("exp")
+        .and_then(|e| e.parse::<i64>().ok())
+        .zip(params.get("sig"))
+        .is_some_and(|(exp, sig)| {
+            verify_avatar_signature(&user_id, exp, sig, &state.config.jwt_secret)
+        });
+
+    if !sig_valid {
+        let token = extract_bearer_or_cookie(
+            &headers,
+            params.get("token").map(|s| s.as_str()),
+            AUTH_COOKIE_NAME,
+        )
+        .ok_or_else(|| {
+            AppError::Unauthorized("Authentication or signed avatar URL required".to_string())
+        })?;
+
+        let claims = validate_jwt(&token, &state.config.jwt_secret)
+            .map_err(|_| AppError::Unauthorized("Invalid authentication token".to_string()))?;
+
+        if claims.sub != user_id {
+            let caller = Users::find_by_id(&claims.sub)
+                .one(&state.db)
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            if !caller.is_some_and(|u| u.is_admin) {
+                return Err(AppError::Forbidden(
+                    "Not authorized to view this user's avatar".to_string(),
+                ));
+            }
+        }
+    }
+
     // Try common extensions, prioritizing jpg since that's what we upload
     for ext in &["jpg", "png", "jpeg", "gif", "webp"] {
         let key = format!("avatars/{}.{}", user_id, ext);
@@ -233,7 +333,14 @@ pub async fn get_avatar(
                 "webp" => "image/webp",
                 _ => "application/octet-stream",
             };
-            return Ok(([(axum::http::header::CONTENT_TYPE, mime)], data).into_response());
+            return Ok((
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::CACHE_CONTROL, "private, no-store"),
+                ],
+                data,
+            )
+                .into_response());
         }
     }
 
@@ -288,7 +395,8 @@ pub async fn get_user_facts(
         facts.unwrap()
     };
 
-    let quota = crate::services::tier_service::TierService::get_user_quota(&state.db, &claims.sub).await?;
+    let quota =
+        crate::services::tier_service::TierService::get_user_quota(&state.db, &claims.sub).await?;
 
     Ok(Json(UserFactsResponse {
         facts: resolved_facts,

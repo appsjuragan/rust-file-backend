@@ -90,6 +90,10 @@ const Workspace = () => {
     favorites,
     toggleFavorite,
     setNewTextFileModalVisible, // Keep this as it's used in FAB
+    setPinModalVisible,
+    setPinModalFile,
+    setPinModalMode,
+    setPinModalTitle,
   } = useFileManager();
 
   const [dragOverId, setDragOverId] = useState<string | null>(null);
@@ -353,6 +357,14 @@ const Workspace = () => {
 
   const handleDoubleClick = (file: FileType) => {
     if (file.scanStatus === "pending" || file.scanStatus === "scanning") return;
+
+    if (file.isLocked) {
+      setPinModalFile(file);
+      setPinModalTitle(`Unlock ${file.name} to access`);
+      setPinModalMode("access");
+      setPinModalVisible(true);
+      return;
+    }
 
     if (file.isShared && file.hasPassword && file.shareToken) {
       if (!sessionStorage.getItem(`verified_share_${file.shareToken}`)) {

@@ -1,9 +1,12 @@
 use crate::api::error::AppError;
 use crate::entities::{prelude::*, *};
 use crate::utils::auth::Claims;
-use axum::{Extension, Json, extract::{Path, State}};
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+};
 use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
-use serde::{Deserialize};
+use serde::Deserialize;
 use utoipa::ToSchema;
 
 #[derive(Deserialize, ToSchema)]
@@ -39,19 +42,31 @@ pub async fn update_tier_settings(
         .one(&state.db)
         .await?
         .ok_or(AppError::Unauthorized("User not found".to_string()))?;
-        
+
     if !user.is_admin {
         return Err(AppError::Forbidden("Admin access required".to_string()));
     }
 
-    let quota_key = format!("quota_{}", req.tier.to_lowercase());
-    let bandwidth_key = format!("bandwidth_{}", req.tier.to_lowercase());
+    let tier = req.tier.to_lowercase();
+    if !matches!(tier.as_str(), "free" | "basic" | "pro") {
+        return Err(AppError::BadRequest(
+            "Invalid tier: must be 'free', 'basic', or 'pro'".to_string(),
+        ));
+    }
+    if req.quota < -1 || req.bandwidth < -1 {
+        return Err(AppError::BadRequest(
+            "Quota and bandwidth limits must be -1 (unlimited) or non-negative".to_string(),
+        ));
+    }
+
+    let quota_key = format!("quota_{}", tier);
+    let bandwidth_key = format!("bandwidth_{}", tier);
 
     for (key, val) in [(quota_key, req.quota), (bandwidth_key, req.bandwidth)] {
         let setting = system_settings::Entity::find_by_id(key.clone())
             .one(&state.db)
             .await?;
-            
+
         if let Some(s) = setting {
             let mut active = s.into_active_model();
             active.value = Set(val.to_string());
@@ -64,7 +79,9 @@ pub async fn update_tier_settings(
                 updated_at: Set(Some(chrono::Utc::now())),
                 updated_by: Set(Some(claims.sub.clone())),
             };
-            system_settings::Entity::insert(active).exec(&state.db).await?;
+            system_settings::Entity::insert(active)
+                .exec(&state.db)
+                .await?;
         }
     }
 
@@ -97,9 +114,16 @@ pub async fn update_user_tier(
         .one(&state.db)
         .await?
         .ok_or(AppError::Unauthorized("User not found".to_string()))?;
-        
+
     if !admin.is_admin {
         return Err(AppError::Forbidden("Admin access required".to_string()));
+    }
+
+    let tier = req.tier.to_lowercase();
+    if !matches!(tier.as_str(), "free" | "basic" | "pro") {
+        return Err(AppError::BadRequest(
+            "Invalid tier: must be 'free', 'basic', or 'pro'".to_string(),
+        ));
     }
 
     let user = Users::find_by_id(target_user_id)
@@ -108,7 +132,7 @@ pub async fn update_user_tier(
         .ok_or(AppError::NotFound("Target user not found".to_string()))?;
 
     let mut active = user.into_active_model();
-    active.tier = Set(req.tier.to_lowercase());
+    active.tier = Set(tier);
     active.update(&state.db).await?;
 
     Ok(Json(serde_json::json!({"status": "ok"})))

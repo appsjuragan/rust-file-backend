@@ -32,6 +32,12 @@ pub enum AppError {
     #[error("Payload Too Large: {0}")]
     PayloadTooLarge(String),
 
+    #[error("Locked: {0}")]
+    Locked(String),
+
+    #[error("Too Many Requests: {0}")]
+    TooManyRequests(String),
+
     #[error("Anyhow error: {0}")]
     Anyhow(#[from] anyhow::Error),
 }
@@ -59,6 +65,8 @@ impl IntoResponse for AppError {
             }
             AppError::Gone(msg) => (StatusCode::GONE, msg),
             AppError::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg),
+            AppError::Locked(msg) => (StatusCode::LOCKED, msg),
+            AppError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg),
             AppError::Anyhow(e) => {
                 tracing::error!("Anyhow error: {:?}", e);
                 (

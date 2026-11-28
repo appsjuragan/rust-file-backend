@@ -1,6 +1,9 @@
+use crate::api::error::AppError;
 use crate::config::SecurityConfig;
+use crate::entities::{prelude::*, user_files};
 use crate::services::{scanner::VirusScanner, storage::StorageService};
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, EntityTrait};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub mod archive;
@@ -35,4 +38,40 @@ impl FileService {
             bulk_lock: crate::utils::keyed_mutex::KeyedMutex::new(),
         }
     }
+}
+
+/// Check if an item or any of its ancestor folders is locked.
+/// Returns `Ok(())` when unlocked, or `AppError::Locked` (HTTP 423) if locked.
+pub async fn ensure_item_unlocked(
+    db: &DatabaseConnection,
+    item: &user_files::Model,
+) -> Result<(), AppError> {
+    if item.is_locked {
+        return Err(AppError::Locked(
+            "Item is locked. Unlock it first to access.".to_string(),
+        ));
+    }
+
+    let mut current_parent = item.parent_id.clone();
+    let mut visited = HashSet::new();
+    visited.insert(item.id.clone());
+
+    let mut depth = 0;
+    while let Some(pid) = current_parent {
+        if pid.is_empty() || depth >= 32 || !visited.insert(pid.clone()) {
+            break;
+        }
+        let Some(parent) = UserFiles::find_by_id(&pid).one(db).await? else {
+            break;
+        };
+        if parent.is_locked {
+            return Err(AppError::Locked(
+                "Parent folder is locked. Unlock it first to access.".to_string(),
+            ));
+        }
+        current_parent = parent.parent_id;
+        depth += 1;
+    }
+
+    Ok(())
 }

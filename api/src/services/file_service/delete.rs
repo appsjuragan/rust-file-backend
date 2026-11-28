@@ -57,12 +57,13 @@ impl FileService {
             ));
         }
 
-        // 🛡 Protection: Cannot delete locked items
+        // 🛡 Protection: Cannot delete locked items or descendants of locked folders
         if item.is_locked {
             return Err(AppError::BadRequest(
                 "Cannot delete locked items. Please unlock them first.".to_string(),
             ));
         }
+        super::ensure_item_unlocked(&self.db, &item).await?;
 
         let trash_folder = self.get_or_create_trash_folder(user_id).await?;
 

@@ -1,4 +1,4 @@
-use crate::utils::auth::validate_jwt;
+use crate::utils::auth::{AUTH_COOKIE_NAME, extract_bearer_or_cookie, validate_jwt};
 use crate::{AppState, entities::prelude::Users};
 use axum::{
     extract::{Request, State},
@@ -19,22 +19,12 @@ pub async fn auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let auth_header = req
-        .headers()
-        .get("Authorization")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .map(|s| s.to_string());
+    let query = req.uri().query().unwrap_or_default();
+    let query_token = serde_urlencoded::from_str::<AuthQuery>(query)
+        .ok()
+        .and_then(|q| q.token);
 
-    let token = if let Some(t) = auth_header {
-        Some(t)
-    } else {
-        // Try query parameter
-        let query = req.uri().query().unwrap_or_default();
-        serde_urlencoded::from_str::<AuthQuery>(query)
-            .ok()
-            .and_then(|q| q.token)
-    };
+    let token = extract_bearer_or_cookie(req.headers(), query_token.as_deref(), AUTH_COOKIE_NAME);
 
     if let Some(token) = token {
         let secret = &state.config.jwt_secret;

@@ -34,8 +34,8 @@ const VerifyPasswordModal: React.FC<IVerifyPasswordModalProps> = ({
             } else {
                 setError("Incorrect password");
             }
-        } catch (err) {
-            setError("Failed to verify password");
+        } catch (err: any) {
+            setError(err?.message || "Failed to verify password");
         } finally {
             setLoading(false);
         }

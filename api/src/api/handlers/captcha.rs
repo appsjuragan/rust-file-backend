@@ -132,6 +132,60 @@ pub fn clear_cooldown(cooldowns: &dashmap::DashMap<String, CooldownEntry>, ip: &
     cooldowns.remove(ip);
 }
 
+/// Check if key (e.g. user PIN or share verify) is currently rate-limited, returning HTTP 429.
+pub fn check_rate_limit(
+    cooldowns: &dashmap::DashMap<String, CooldownEntry>,
+    key: &str,
+) -> Result<(), AppError> {
+    if let Some(entry) = cooldowns.get(key)
+        && let Some(locked_until) = entry.locked_until
+    {
+        let now = chrono::Utc::now();
+        if now < locked_until {
+            let remaining = (locked_until - now).num_seconds().max(1);
+            return Err(AppError::TooManyRequests(format!(
+                "Too many failed attempts. Please wait {} seconds before trying again.",
+                remaining
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Record a failed sensitive secret check (PIN / share password) with strict escalating lockout.
+pub fn record_secret_failure(cooldowns: &dashmap::DashMap<String, CooldownEntry>, key: &str) {
+    let now = chrono::Utc::now();
+    let mut entry = cooldowns.entry(key.to_string()).or_insert(CooldownEntry {
+        failed_attempts: 0,
+        last_attempt: now,
+        locked_until: None,
+    });
+
+    if (now - entry.last_attempt).num_minutes() > 15 {
+        entry.failed_attempts = 0;
+        entry.locked_until = None;
+    }
+
+    entry.failed_attempts += 1;
+    entry.last_attempt = now;
+
+    match entry.failed_attempts {
+        3..=4 => {
+            entry.locked_until = Some(now + chrono::Duration::seconds(30));
+        }
+        5..=7 => {
+            entry.locked_until = Some(now + chrono::Duration::seconds(120));
+        }
+        8..=9 => {
+            entry.locked_until = Some(now + chrono::Duration::seconds(900));
+        }
+        n if n >= 10 => {
+            entry.locked_until = Some(now + chrono::Duration::seconds(1800));
+        }
+        _ => {}
+    }
+}
+
 /// Generate a new CAPTCHA challenge
 #[utoipa::path(
     get,

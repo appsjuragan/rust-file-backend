@@ -1,8 +1,9 @@
 use crate::config::SecurityConfig;
 
 use crate::entities::upload_sessions;
-use crate::services::file_service::{FileService, StagedFile};
+use crate::services::file_service::{FileService, StagedFile, ensure_item_unlocked};
 use crate::services::storage::StorageService;
+use crate::services::tier_service::TierService;
 use anyhow::{Result, anyhow};
 use chrono::Utc;
 use sea_orm::ActiveValue::Set;
@@ -28,7 +29,6 @@ pub struct InitUploadRequest {
 pub struct InitUploadResponse {
     pub upload_id: String,
     pub chunk_size: i64,
-    pub key: String,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -100,6 +100,9 @@ impl UploadService {
         user_id: String,
         req: InitUploadRequest,
     ) -> Result<InitUploadResponse> {
+        if req.total_size <= 0 {
+            return Err(anyhow!("Invalid file size: total_size must be positive"));
+        }
         if req.total_size > self.config.max_file_size as i64 {
             return Err(anyhow!(
                 "File too large. Max: {} bytes",
@@ -107,8 +110,44 @@ impl UploadService {
             ));
         }
 
+        let raw_name = req.file_name.trim();
+        if raw_name.is_empty() || raw_name.len() > 255 {
+            return Err(anyhow!(
+                "Invalid file name length (must be between 1 and 255 characters)"
+            ));
+        }
+        if raw_name.contains("..")
+            || raw_name.contains('/')
+            || raw_name.contains('\\')
+            || raw_name.chars().any(|c| c.is_control())
+        {
+            return Err(anyhow!(
+                "Invalid file name: path separators, traversal sequences, and control characters are not allowed"
+            ));
+        }
+        if let Some(ref ft) = req.file_type
+            && (ft.len() > 128 || ft.chars().any(|c| c.is_control()))
+        {
+            return Err(anyhow!("Invalid file_type"));
+        }
+
+        TierService::check_upload_allowed(&self.db, &user_id, req.total_size as u64)
+            .await
+            .map_err(|e| anyhow!("{}", e))?;
+
+        let rules = crate::utils::validation::ValidationRules::load(
+            &self.db,
+            self.config.max_file_size,
+            self.config.chunk_size,
+        )
+        .await?;
+        let safe_filename = crate::utils::validation::sanitize_filename(raw_name, &rules)?;
+
         let chunk_size = self.config.chunk_size as i64;
         let total_chunks = (req.total_size as f64 / chunk_size as f64).ceil() as i32;
+        if total_chunks <= 0 {
+            return Err(anyhow!("Invalid chunk count"));
+        }
         let s3_key = format!("multipart/{}", Uuid::new_v4());
 
         let s3_upload_id = self.storage.create_multipart_upload(&s3_key).await?;
@@ -116,7 +155,7 @@ impl UploadService {
         let session = upload_sessions::ActiveModel {
             id: Set(Uuid::new_v4().to_string()),
             user_id: Set(user_id),
-            file_name: Set(req.file_name),
+            file_name: Set(safe_filename),
             file_type: Set(req.file_type),
             s3_key: Set(s3_key.clone()),
             upload_id: Set(s3_upload_id),
@@ -135,7 +174,6 @@ impl UploadService {
         Ok(InitUploadResponse {
             upload_id: saved_session.id,
             chunk_size,
-            key: s3_key,
         })
     }
 
@@ -158,6 +196,13 @@ impl UploadService {
 
         if part_number < 1 || part_number > session.total_chunks {
             return Err(anyhow!("Invalid part number"));
+        }
+
+        if data.is_empty() || data.len() > session.chunk_size as usize {
+            return Err(anyhow!(
+                "Invalid chunk size (must be between 1 and {} bytes)",
+                session.chunk_size
+            ));
         }
 
         // Upload to S3
@@ -228,6 +273,21 @@ impl UploadService {
                 session.total_chunks,
                 parts.len()
             ));
+        }
+
+        if let Some(pid) = req.parent_id {
+            let parent = crate::entities::user_files::Entity::find_by_id(pid.to_string())
+                .filter(crate::entities::user_files::Column::UserId.eq(&user_id))
+                .filter(crate::entities::user_files::Column::DeletedAt.is_null())
+                .one(&self.db)
+                .await?
+                .ok_or_else(|| anyhow!("Parent folder not found"))?;
+            if !parent.is_folder {
+                return Err(anyhow!("Parent is not a folder"));
+            }
+            ensure_item_unlocked(&self.db, &parent)
+                .await
+                .map_err(|e| anyhow!("{}", e))?;
         }
 
         // 1. Complete S3 Multipart

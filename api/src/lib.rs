@@ -146,6 +146,16 @@ use utoipa_swagger_ui::SwaggerUi;
 )]
 pub struct ApiDoc;
 
+/// Metadata associated with a short-lived download ticket.
+#[derive(Clone, Debug)]
+pub struct DownloadTicket {
+    pub file_id: String,
+    pub user_id: String,
+    pub expires_at: DateTime<Utc>,
+    pub bandwidth_limit: Option<i64>,
+    pub is_archive: bool,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: DatabaseConnection,
@@ -154,7 +164,7 @@ pub struct AppState {
     pub file_service: Arc<FileService>,
     pub upload_service: Arc<crate::services::upload_service::UploadService>,
     pub config: SecurityConfig,
-    pub download_tickets: Arc<DashMap<String, (String, DateTime<Utc>, Option<i64>)>>,
+    pub download_tickets: Arc<DashMap<String, DownloadTicket>>,
     pub captchas: Arc<DashMap<String, CaptchaChallenge>>,
     pub cooldowns: Arc<DashMap<String, CooldownEntry>>,
     /// In-memory OTP device-auth sessions for desktop sync client (keyed by device_code)

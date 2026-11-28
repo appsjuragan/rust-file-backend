@@ -39,6 +39,8 @@ pub async fn get_zip_contents(
         .await?
         .ok_or(AppError::NotFound("File not found".to_string()))?;
 
+    crate::services::file_service::ensure_item_unlocked(&state.db, &user_file).await?;
+
     if user_file.is_folder {
         return Err(AppError::BadRequest(
             "Folders cannot be archives".to_string(),

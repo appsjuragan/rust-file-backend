@@ -108,7 +108,11 @@ const PreviewFileItem: React.FC<IPreviewFileItemProps> = ({
       // Only fetch content for text/archive if this item is ACTIVE
       if (isActive) {
         if (isTextFile) {
-          fetch(urlToUse)
+          const token = localStorage.getItem("token");
+          fetch(urlToUse, {
+            credentials: "include",
+            headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          })
             .then((res) => res.text())
             .then((text) => {
               setTextContent(text);

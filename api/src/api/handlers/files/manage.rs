@@ -1,7 +1,10 @@
 use crate::api::error::AppError;
+use crate::api::handlers::captcha::{check_rate_limit, clear_cooldown, record_secret_failure};
 use crate::entities::{prelude::*, *};
 use crate::services::audit::{AuditEventType, AuditService};
+use crate::services::file_service::ensure_item_unlocked;
 use crate::utils::auth::Claims;
+use crate::utils::hash::{hash_pin, verify_pin};
 use crate::utils::validation::sanitize_filename;
 use axum::{
     Extension, Json,
@@ -286,6 +289,8 @@ pub async fn rename_item(
             "Item not found or already deleted".to_string(),
         ))?;
 
+    ensure_item_unlocked(&state.db, &item).await?;
+
     let rules = crate::utils::validation::ValidationRules::load(
         &state.db,
         state.config.max_file_size,
@@ -415,26 +420,23 @@ pub async fn rename_item(
         }
     }
 
-    let mut active: user_files::ActiveModel = item.clone().into();
-    if let Some(name) = req.name {
-        let rules = crate::utils::validation::ValidationRules::load(
-            &state.db,
-            state.config.max_file_size,
-            state.config.chunk_size,
-        )
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to load validation rules: {}", e)))?;
-
-        let sanitized_name =
-            sanitize_filename(&name, &rules).map_err(|e| AppError::BadRequest(e.to_string()))?;
-        active.filename = Set(sanitized_name);
+    if let Some(ref pid) = target_parent_id
+        && item.parent_id.as_ref() != Some(pid)
+        && let Some(dest) = UserFiles::find_by_id(pid)
+            .filter(user_files::Column::UserId.eq(&claims.sub))
+            .filter(user_files::Column::DeletedAt.is_null())
+            .one(&state.db)
+            .await?
+    {
+        ensure_item_unlocked(&state.db, &dest).await?;
     }
-    if let Some(parent_id) = req.parent_id {
-        if parent_id == "root" || parent_id == "0" {
-            active.parent_id = Set(None);
-        } else {
-            active.parent_id = Set(Some(parent_id));
-        }
+
+    let mut active: user_files::ActiveModel = item.clone().into();
+    if req.name.is_some() {
+        active.filename = Set(target_filename);
+    }
+    if req.parent_id.is_some() {
+        active.parent_id = Set(target_parent_id);
     }
     active.updated_at = Set(Some(Utc::now()));
 
@@ -510,6 +512,49 @@ pub(crate) async fn return_file_metadata(
     }))
 }
 
+async fn verify_lock_passphrase(
+    state: &crate::AppState,
+    user_id: &str,
+    passphrase: Option<String>,
+    action: &str,
+) -> Result<(), AppError> {
+    let rl_key = format!("pin_attempt:{}", user_id);
+    check_rate_limit(&state.cooldowns, &rl_key)?;
+
+    let settings = UserSettings::find_by_id(user_id.to_string())
+        .one(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound("User settings not found".to_string()))?;
+
+    let passphrase_hash = settings
+        .lock_passphrase
+        .clone()
+        .ok_or_else(|| AppError::Forbidden("Lock passphrase not set in settings".to_string()))?;
+
+    let req_pass = passphrase
+        .ok_or_else(|| AppError::Forbidden(format!("Passphrase required to {}", action)))?;
+    if req_pass.len() > 128 {
+        return Err(AppError::BadRequest("Passphrase is too long".to_string()));
+    }
+
+    let (valid, needs_upgrade) = verify_pin(&req_pass, &passphrase_hash);
+    if !valid {
+        record_secret_failure(&state.cooldowns, &rl_key);
+        return Err(AppError::Forbidden("Passphrase incorrect".to_string()));
+    }
+
+    clear_cooldown(&state.cooldowns, &rl_key);
+
+    if needs_upgrade && let Ok(new_hash) = hash_pin(&req_pass) {
+        let mut active_settings = settings.into_active_model();
+        active_settings.lock_passphrase = Set(Some(new_hash));
+        active_settings.updated_at = Set(Utc::now());
+        let _ = active_settings.update(&state.db).await;
+    }
+
+    Ok(())
+}
+
 #[utoipa::path(
     post,
     path = "/files/{id}/lock",
@@ -520,7 +565,8 @@ pub(crate) async fn return_file_metadata(
         (status = 200, description = "Item locked", body = FileMetadataResponse),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Passphrase incorrect or not set"),
-        (status = 404, description = "Item not found")
+        (status = 404, description = "Item not found"),
+        (status = 429, description = "Too many failed attempts")
     ),
     security(
         ("jwt" = [])
@@ -532,25 +578,9 @@ pub async fn lock_item(
     Path(id): Path<String>,
     Json(req): Json<LockUnlockRequest>,
 ) -> Result<Json<FileMetadataResponse>, AppError> {
-    // 1. Check if user has a lock passphrase
-    let settings = UserSettings::find_by_id(claims.sub.clone())
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("User settings not found".to_string()))?;
+    verify_lock_passphrase(&state, &claims.sub, req.passphrase, "lock").await?;
 
-    let passphrase_hash = settings
-        .lock_passphrase
-        .ok_or_else(|| AppError::Forbidden("Lock passphrase not set in settings".to_string()))?;
-
-    // 2. Verify passphrase
-    let req_pass = req
-        .passphrase
-        .ok_or_else(|| AppError::Forbidden("Passphrase required to lock".to_string()))?;
-    if crate::utils::hash::calculate_hash(req_pass.as_bytes()) != passphrase_hash {
-        return Err(AppError::Forbidden("Passphrase incorrect".to_string()));
-    }
-
-    // 3. Update item
+    // Update item
     let item = UserFiles::find_by_id(&id)
         .filter(user_files::Column::UserId.eq(&claims.sub))
         .filter(user_files::Column::DeletedAt.is_null())
@@ -562,6 +592,9 @@ pub async fn lock_item(
     active.is_locked = Set(true);
     active.updated_at = Set(Some(Utc::now()));
     let res = active.update(&state.db).await?;
+
+    // Purge any outstanding direct download tickets for the newly locked item
+    state.download_tickets.retain(|_, t| t.file_id != id);
 
     return_file_metadata(state, res).await
 }
@@ -576,7 +609,8 @@ pub async fn lock_item(
         (status = 200, description = "Item unlocked", body = FileMetadataResponse),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Passphrase incorrect"),
-        (status = 404, description = "Item not found")
+        (status = 404, description = "Item not found"),
+        (status = 429, description = "Too many failed attempts")
     ),
     security(
         ("jwt" = [])
@@ -588,24 +622,9 @@ pub async fn unlock_item(
     Path(id): Path<String>,
     Json(req): Json<LockUnlockRequest>,
 ) -> Result<Json<FileMetadataResponse>, AppError> {
-    // 1. Verify passphrase
-    let settings = UserSettings::find_by_id(claims.sub.clone())
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| AppError::NotFound("User settings not found".to_string()))?;
+    verify_lock_passphrase(&state, &claims.sub, req.passphrase, "unlock").await?;
 
-    let passphrase_hash = settings
-        .lock_passphrase
-        .ok_or_else(|| AppError::Forbidden("Lock passphrase not set".to_string()))?;
-
-    let req_pass = req
-        .passphrase
-        .ok_or_else(|| AppError::Forbidden("Passphrase required to unlock".to_string()))?;
-    if crate::utils::hash::calculate_hash(req_pass.as_bytes()) != passphrase_hash {
-        return Err(AppError::Forbidden("Passphrase incorrect".to_string()));
-    }
-
-    // 2. Update item
+    // Update item
     let item = UserFiles::find_by_id(&id)
         .filter(user_files::Column::UserId.eq(&claims.sub))
         .filter(user_files::Column::DeletedAt.is_null())
@@ -639,6 +658,8 @@ pub async fn empty_trash(
     Extension(claims): Extension<Claims>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<StatusCode, AppError> {
+    Uuid::parse_str(&id).map_err(|_| AppError::BadRequest("Invalid folder ID".to_string()))?;
+
     // 1. Ensure it exists AND belongs to the user AND IS SYSTEM/TRASH
     let folder = UserFiles::find_by_id(id.clone())
         .filter(user_files::Column::UserId.eq(&claims.sub))
@@ -658,24 +679,41 @@ pub async fn empty_trash(
     // 2. Perform recursive HARD DELETE of all contents (items whose ancestor is this folder)
     let db_backend = state.db.get_database_backend();
 
-    // SQLite and Postgres both support WITH RECURSIVE
-    let sql = format!(
-        r#"
-        WITH RECURSIVE descendants AS (
-            SELECT id FROM user_files WHERE parent_id = '{}' AND user_id = '{}'
-            UNION ALL
-            SELECT u.id FROM user_files u INNER JOIN descendants d ON u.parent_id = d.id WHERE u.user_id = '{}'
+    let stmt = if db_backend == sea_orm::DatabaseBackend::Postgres {
+        sea_orm::Statement::from_sql_and_values(
+            db_backend,
+            r#"
+            WITH RECURSIVE descendants AS (
+                SELECT id FROM user_files WHERE parent_id = $1 AND user_id = $2
+                UNION ALL
+                SELECT u.id FROM user_files u INNER JOIN descendants d ON u.parent_id = d.id WHERE u.user_id = $2
+            )
+            DELETE FROM user_files WHERE id IN (SELECT id FROM descendants) AND user_id = $2
+            "#,
+            [id.into(), claims.sub.into()],
         )
-        DELETE FROM user_files WHERE id IN (SELECT id FROM descendants) AND user_id = '{}'
-        "#,
-        id, claims.sub, claims.sub, claims.sub
-    );
+    } else {
+        sea_orm::Statement::from_sql_and_values(
+            db_backend,
+            r#"
+            WITH RECURSIVE descendants AS (
+                SELECT id FROM user_files WHERE parent_id = ? AND user_id = ?
+                UNION ALL
+                SELECT u.id FROM user_files u INNER JOIN descendants d ON u.parent_id = d.id WHERE u.user_id = ?
+            )
+            DELETE FROM user_files WHERE id IN (SELECT id FROM descendants) AND user_id = ?
+            "#,
+            [
+                id.into(),
+                claims.sub.clone().into(),
+                claims.sub.clone().into(),
+                claims.sub.into(),
+            ],
+        )
+    };
 
     // Note: We don't delete the Trash folder itself, just its contents.
-    state
-        .db
-        .execute(sea_orm::Statement::from_string(db_backend, sql))
-        .await?;
+    state.db.execute(stmt).await?;
 
     Ok(StatusCode::OK)
 }

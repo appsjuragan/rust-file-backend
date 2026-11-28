@@ -1,14 +1,22 @@
 use crate::api::error::AppError;
+use crate::api::handlers::captcha::{
+    check_rate_limit, clear_cooldown, extract_client_ip, record_secret_failure,
+};
 use crate::entities::{prelude::*, *};
 use crate::services::audit::{AuditEventType, AuditService};
+use crate::services::file_service::ensure_item_unlocked;
 use crate::services::share_service::ShareService;
-use crate::utils::auth::{Claims, validate_jwt};
+use crate::utils::auth::{
+    AUTH_COOKIE_NAME, Claims, SHARE_COOKIE_PREFIX, build_http_only_cookie,
+    create_share_access_token, extract_bearer_or_cookie, extract_cookie, validate_jwt,
+    verify_share_access_token,
+};
 use axum::{
     Extension, Json,
     body::Body,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use chrono::Utc;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -83,6 +91,8 @@ pub struct VerifySharePasswordRequest {
 #[derive(Serialize, ToSchema)]
 pub struct VerifySharePasswordResponse {
     pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -114,27 +124,47 @@ pub struct UserSearchQuery {
     pub q: Option<String>,
 }
 
-/// Try to extract JWT claims from request headers or query (optional auth)
+/// Try to extract JWT claims from request headers, query, or HttpOnly auth cookie (optional auth)
 fn try_extract_claims(
     headers: &HeaderMap,
     query_token: Option<&str>,
     jwt_secret: &str,
 ) -> Option<Claims> {
-    let mut token = headers
-        .get("Authorization")
+    let token = extract_bearer_or_cookie(headers, query_token, AUTH_COOKIE_NAME)?;
+    validate_jwt(&token, jwt_secret).ok()
+}
+
+/// Enforce `/verify` gate for password-protected shares via header, query param, or cookie.
+fn require_share_password_verified(
+    share: &share_links::Model,
+    headers: &HeaderMap,
+    query_access_token: Option<&str>,
+    jwt_secret: &str,
+) -> Result<(), AppError> {
+    let Some(ref password_hash) = share.password_hash else {
+        return Ok(());
+    };
+
+    let cookie_name = format!("{}{}", SHARE_COOKIE_PREFIX, share.id);
+    let token = headers
+        .get("X-Share-Access-Token")
         .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "));
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            query_access_token
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| extract_cookie(headers, &cookie_name));
 
-    if token.is_none() {
-        if let Some(q) = query_token {
-            token = Some(q);
-        }
-    }
-
-    if let Some(t) = token {
-        validate_jwt(t, jwt_secret).ok()
-    } else {
-        None
+    match token {
+        Some(t) if verify_share_access_token(&t, &share.id, password_hash, jwt_secret) => Ok(()),
+        _ => Err(AppError::Forbidden(
+            "Password verification required before accessing this share".to_string(),
+        )),
     }
 }
 
@@ -227,6 +257,13 @@ pub async fn create_share(
             "permission must be 'view' or 'download'".to_string(),
         ));
     }
+    if let Some(ref pwd) = req.password
+        && pwd.len() > 128
+    {
+        return Err(AppError::BadRequest(
+            "Share password cannot exceed 128 characters".to_string(),
+        ));
+    }
     if req.share_type == "user" && req.shared_with_user_id.is_none() {
         return Err(AppError::BadRequest(
             "shared_with_user_id required for user share".to_string(),
@@ -281,7 +318,7 @@ pub async fn create_share(
         .await?;
 
     let share_creator = Users::find_by_id(&share.created_by).one(&state.db).await?;
-    let creator_name = share_creator.and_then(|u| u.name.clone().or(u.email.clone()));
+    let creator_name = share_creator.and_then(|u| u.name.clone().or(Some(u.username)));
 
     Ok((
         StatusCode::CREATED,
@@ -344,7 +381,7 @@ pub async fn list_shares(
     };
 
     let share_creator = Users::find_by_id(&claims.sub).one(&state.db).await?;
-    let creator_name = share_creator.and_then(|u| u.name.clone().or(u.email.clone()));
+    let creator_name = share_creator.and_then(|u| u.name.clone().or(Some(u.username.clone())));
 
     let result: Vec<ShareResponse> = shares
         .into_iter()
@@ -476,7 +513,7 @@ pub async fn list_incoming_shares(
             permission: share.permission,
             expires_at: share.expires_at,
             created_at: share.created_at.unwrap_or_else(Utc::now),
-            shared_by: creator.and_then(|u| u.name.clone().or(u.email.clone())),
+            shared_by: creator.and_then(|u| u.name.clone().or(Some(u.username.clone()))),
             filename: user_file.as_ref().map(|f| f.filename.clone()),
             is_folder: user_file.as_ref().map(|f| f.is_folder),
             size: storage_file.as_ref().map(|s| s.size),
@@ -623,6 +660,15 @@ pub async fn get_public_share(
             "Shared file no longer exists".to_string(),
         ))?;
 
+    ensure_item_unlocked(&state.db, &user_file).await?;
+
+    if user_file
+        .expires_at
+        .is_some_and(|expires| Utc::now() > expires)
+    {
+        return Err(AppError::Gone("Shared file has expired".to_string()));
+    }
+
     let storage_file = if let Some(ref sid) = user_file.storage_file_id {
         StorageFiles::find_by_id(sid).one(&state.db).await?
     } else {
@@ -668,7 +714,7 @@ pub async fn get_public_share(
             .unwrap_or(false),
         share_type: share.share_type,
         requires_auth,
-        shared_by: creator.and_then(|u| u.name.clone().or(u.email.clone())),
+        shared_by: creator.and_then(|u| u.name.clone().or(Some(u.username))),
     }))
 }
 
@@ -681,7 +727,8 @@ pub async fn get_public_share(
     responses(
         (status = 200, description = "Password verification result", body = VerifySharePasswordResponse),
         (status = 404, description = "Share not found"),
-        (status = 410, description = "Share expired")
+        (status = 410, description = "Share expired"),
+        (status = 429, description = "Too many failed attempts")
     )
 )]
 pub async fn verify_share_password(
@@ -689,10 +736,18 @@ pub async fn verify_share_password(
     Path(token): Path<String>,
     headers: HeaderMap,
     Json(req): Json<VerifySharePasswordRequest>,
-) -> Result<Json<VerifySharePasswordResponse>, AppError> {
+) -> Result<Response, AppError> {
+    if req.password.len() > 128 {
+        return Err(AppError::BadRequest("Password is too long".to_string()));
+    }
+
     let share = ShareService::get_share_by_token(&state.db, &token).await?;
 
     let ip = extract_ip(&headers);
+    let client_ip = extract_client_ip(&headers);
+    let rl_key = format!("share_verify:{}:{}", share.id, client_ip);
+    check_rate_limit(&state.cooldowns, &rl_key)?;
+
     let ua = extract_user_agent(&headers);
 
     let verified = match &share.password_hash {
@@ -722,7 +777,7 @@ pub async fn verify_share_password(
         .log(
             AuditEventType::ShareAccess,
             None,
-            Some(share.user_file_id),
+            Some(share.user_file_id.clone()),
             if verified {
                 "share_password_verified"
             } else {
@@ -737,13 +792,49 @@ pub async fn verify_share_password(
         )
         .await;
 
-    Ok(Json(VerifySharePasswordResponse { verified }))
+    if !verified {
+        record_secret_failure(&state.cooldowns, &rl_key);
+        return Ok(Json(VerifySharePasswordResponse {
+            verified: false,
+            access_token: None,
+        })
+        .into_response());
+    }
+
+    clear_cooldown(&state.cooldowns, &rl_key);
+
+    if let Some(ref hash) = share.password_hash {
+        let access_token =
+            create_share_access_token(&share.id, hash, &state.config.jwt_secret, 3600);
+        let mut response = Json(VerifySharePasswordResponse {
+            verified: true,
+            access_token: Some(access_token.clone()),
+        })
+        .into_response();
+
+        let cookie_name = format!("{}{}", SHARE_COOKIE_PREFIX, share.id);
+        if let Ok(cookie_val) =
+            build_http_only_cookie(&cookie_name, &access_token, 3600, Some(&headers)).parse()
+        {
+            response
+                .headers_mut()
+                .append(header::SET_COOKIE, cookie_val);
+        }
+        return Ok(response);
+    }
+
+    Ok(Json(VerifySharePasswordResponse {
+        verified: true,
+        access_token: None,
+    })
+    .into_response())
 }
 
 #[derive(Deserialize)]
 pub struct DownloadSharedFileQuery {
     pub file_id: Option<String>,
     pub auth_token: Option<String>,
+    pub access_token: Option<String>,
 }
 
 /// Download shared file (public)
@@ -758,7 +849,8 @@ pub struct DownloadSharedFileQuery {
         (status = 200, description = "File download redirect"),
         (status = 403, description = "Download not permitted"),
         (status = 404, description = "Share not found"),
-        (status = 410, description = "Share expired")
+        (status = 410, description = "Share expired"),
+        (status = 423, description = "Item is locked")
     )
 )]
 pub async fn download_shared_file(
@@ -779,13 +871,37 @@ pub async fn download_shared_file(
         check_share_access(&state.db, &share, claims.as_ref().map(|c| c.sub.as_str())).await?;
     }
 
-    // Password-protected shares are verified via /verify endpoint first.
-    // The share token itself is the security gate; no password in URLs.
+    // F-1: Enforce /verify gate for password-protected shares
+    require_share_password_verified(
+        &share,
+        &headers,
+        query.access_token.as_deref(),
+        &state.config.jwt_secret,
+    )?;
 
-    if share.permission != "download" && share.permission != "view" {
+    // F-2: View-only shares cannot be downloaded
+    if share.permission != "download" {
         return Err(AppError::Forbidden(
-            "Access is not permitted for this share".to_string(),
+            "Download is not permitted for view-only shares".to_string(),
         ));
+    }
+
+    // Verify root shared item is neither deleted nor locked nor expired
+    let root_file = UserFiles::find_by_id(&share.user_file_id)
+        .filter(user_files::Column::DeletedAt.is_null())
+        .one(&state.db)
+        .await?
+        .ok_or(AppError::NotFound(
+            "Shared file no longer exists".to_string(),
+        ))?;
+
+    ensure_item_unlocked(&state.db, &root_file).await?;
+
+    if root_file
+        .expires_at
+        .is_some_and(|expires| Utc::now() > expires)
+    {
+        return Err(AppError::Gone("Shared item has expired".to_string()));
     }
 
     // If file_id is provided, verify it belongs to the share
@@ -794,6 +910,7 @@ pub async fn download_shared_file(
             fid.clone()
         } else {
             let child = UserFiles::find_by_id(fid)
+                .filter(user_files::Column::DeletedAt.is_null())
                 .one(&state.db)
                 .await?
                 .ok_or(AppError::NotFound("File not found".to_string()))?;
@@ -809,13 +926,22 @@ pub async fn download_shared_file(
         share.user_file_id.clone()
     };
 
-    let user_file = UserFiles::find_by_id(&target_file_id)
-        .filter(user_files::Column::DeletedAt.is_null())
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound(
-            "Shared file no longer exists".to_string(),
-        ))?;
+    let user_file = if target_file_id == root_file.id {
+        root_file
+    } else {
+        let uf = UserFiles::find_by_id(&target_file_id)
+            .filter(user_files::Column::DeletedAt.is_null())
+            .one(&state.db)
+            .await?
+            .ok_or(AppError::NotFound(
+                "Shared file no longer exists".to_string(),
+            ))?;
+        ensure_item_unlocked(&state.db, &uf).await?;
+        if uf.expires_at.is_some_and(|expires| Utc::now() > expires) {
+            return Err(AppError::Gone("Shared file has expired".to_string()));
+        }
+        uf
+    };
 
     if user_file.is_folder {
         return Err(AppError::BadRequest("Cannot download a folder".to_string()));
@@ -859,7 +985,7 @@ pub async fn download_shared_file(
         )
         .await;
 
-    // Generate presigned URL (same approach as files.rs download_file)
+    // Generate presigned URL
     let content_type = storage_file
         .mime_type
         .clone()
@@ -878,21 +1004,16 @@ pub async fn download_shared_file(
         ascii_filename
     };
     let encoded_filename = utf8_percent_encode(&user_file.filename, NON_ALPHANUMERIC).to_string();
-    let disposition_type = if share.permission == "view" {
-        "inline"
-    } else {
-        "attachment"
-    };
     let content_disposition = format!(
-        "{}; filename=\"{}\"; filename*=UTF-8''{}",
-        disposition_type, fallback_filename, encoded_filename
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        fallback_filename, encoded_filename
     );
 
     let presigned_url = state
         .storage
         .generate_presigned_url_raw(
             &storage_file.s3_key,
-            43200,
+            300,
             &content_type,
             &content_disposition,
         )
@@ -912,12 +1033,17 @@ pub async fn download_shared_file(
     let internal_redirect_uri = format!("/minio_protected{}?{}", path, url_qs);
 
     // Resolve bandwidth limit for the downloader
-    let downloader_id = try_extract_claims(&headers, query.auth_token.as_deref(), &state.config.jwt_secret)
-        .map(|c| c.sub)
-        .unwrap_or_else(|| "".to_string()); // Fallback to empty/guest
+    let downloader_id = try_extract_claims(
+        &headers,
+        query.auth_token.as_deref(),
+        &state.config.jwt_secret,
+    )
+    .map(|c| c.sub)
+    .unwrap_or_default();
 
     let quota = if !downloader_id.is_empty() {
-        crate::services::tier_service::TierService::get_user_quota(&state.db, &downloader_id).await?
+        crate::services::tier_service::TierService::get_user_quota(&state.db, &downloader_id)
+            .await?
     } else {
         // Guest/Public limit - use "free" tier settings
         let quota_key = "bandwidth_free".to_string();
@@ -937,14 +1063,13 @@ pub async fn download_shared_file(
         .header("X-Accel-Redirect", internal_redirect_uri)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_DISPOSITION, content_disposition)
-        .header(header::CACHE_CONTROL, "no-cache");
+        .header(header::CACHE_CONTROL, "private, no-store");
 
     if quota.bandwidth_limit_bps > 0 {
         builder = builder.header("X-Accel-Limit-Rate", quota.bandwidth_limit_bps.to_string());
     }
 
-    Ok(builder.body(Body::empty())
-        .unwrap())
+    Ok(builder.body(Body::empty()).unwrap())
 }
 
 /// List shared folder contents (public)
@@ -961,21 +1086,44 @@ pub async fn download_shared_file(
 pub async fn list_shared_folder(
     State(state): State<crate::AppState>,
     Path(token): Path<String>,
+    Query(query): Query<DownloadSharedFileQuery>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<PublicFileEntry>>, AppError> {
     let share = ShareService::get_share_by_token(&state.db, &token).await?;
 
     // Check access control for non-public shares
     if share.share_type != "public" {
-        let claims = try_extract_claims(&headers, None, &state.config.jwt_secret);
+        let claims = try_extract_claims(
+            &headers,
+            query.auth_token.as_deref(),
+            &state.config.jwt_secret,
+        );
         check_share_access(&state.db, &share, claims.as_ref().map(|c| c.sub.as_str())).await?;
     }
 
-    // Validate that it's a folder
+    // F-1: Enforce /verify gate for password-protected shares
+    require_share_password_verified(
+        &share,
+        &headers,
+        query.access_token.as_deref(),
+        &state.config.jwt_secret,
+    )?;
+
+    // Validate that it's a folder and unlocked
     let user_file = UserFiles::find_by_id(&share.user_file_id)
+        .filter(user_files::Column::DeletedAt.is_null())
         .one(&state.db)
         .await?
         .ok_or(AppError::NotFound("Shared item not found".to_string()))?;
+
+    ensure_item_unlocked(&state.db, &user_file).await?;
+
+    if user_file
+        .expires_at
+        .is_some_and(|expires| Utc::now() > expires)
+    {
+        return Err(AppError::Gone("Shared item has expired".to_string()));
+    }
 
     if !user_file.is_folder {
         return Err(AppError::BadRequest(
@@ -983,19 +1131,18 @@ pub async fn list_shared_folder(
         ));
     }
 
-    // Passwords should be verified by the frontend before calling this.
-    // However, for extra security, the frontend could pass a session token or cookie.
-    // For now, we list if verified.
-
     let children = UserFiles::find()
         .filter(user_files::Column::ParentId.eq(&user_file.id))
         .filter(user_files::Column::DeletedAt.is_null())
+        .filter(user_files::Column::IsLocked.eq(false))
         .find_also_related(StorageFiles)
         .all(&state.db)
         .await?;
 
+    let now = Utc::now();
     let result = children
         .into_iter()
+        .filter(|(child, _)| child.expires_at.is_none_or(|exp| now <= exp))
         .map(|(child, storage)| PublicFileEntry {
             id: child.id,
             filename: child.filename,
@@ -1065,11 +1212,35 @@ pub async fn get_public_share_thumbnail(
         check_share_access(&state.db, &share, claims.as_ref().map(|c| c.sub.as_str())).await?;
     }
 
+    // F-1: Enforce /verify gate for password-protected shares
+    require_share_password_verified(
+        &share,
+        &headers,
+        query.access_token.as_deref(),
+        &state.config.jwt_secret,
+    )?;
+
+    let root_file = UserFiles::find_by_id(&share.user_file_id)
+        .filter(user_files::Column::DeletedAt.is_null())
+        .one(&state.db)
+        .await?
+        .ok_or(AppError::NotFound("File not found".to_string()))?;
+
+    ensure_item_unlocked(&state.db, &root_file).await?;
+
+    if root_file
+        .expires_at
+        .is_some_and(|expires| Utc::now() > expires)
+    {
+        return Err(AppError::Gone("Shared item has expired".to_string()));
+    }
+
     let target_file_id = if let Some(ref fid) = query.file_id {
         if fid == &share.user_file_id {
             fid.clone()
         } else {
             let child = UserFiles::find_by_id(fid)
+                .filter(user_files::Column::DeletedAt.is_null())
                 .one(&state.db)
                 .await?
                 .ok_or(AppError::NotFound("File not found".to_string()))?;
@@ -1083,10 +1254,20 @@ pub async fn get_public_share_thumbnail(
         share.user_file_id.clone()
     };
 
-    let user_file = UserFiles::find_by_id(&target_file_id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound("File not found".to_string()))?;
+    let user_file = if target_file_id == root_file.id {
+        root_file
+    } else {
+        let uf = UserFiles::find_by_id(&target_file_id)
+            .filter(user_files::Column::DeletedAt.is_null())
+            .one(&state.db)
+            .await?
+            .ok_or(AppError::NotFound("File not found".to_string()))?;
+        ensure_item_unlocked(&state.db, &uf).await?;
+        if uf.expires_at.is_some_and(|expires| Utc::now() > expires) {
+            return Err(AppError::Gone("Shared file has expired".to_string()));
+        }
+        uf
+    };
 
     let storage_file_id = user_file
         .storage_file_id
@@ -1104,7 +1285,7 @@ pub async fn get_public_share_thumbnail(
     let thumbnail_key = format!("thumbnails/{}.webp", storage_file_id);
     let presigned_url = state
         .storage
-        .generate_presigned_url_raw(&thumbnail_key, 43200, "image/webp", "inline")
+        .generate_presigned_url_raw(&thumbnail_key, 300, "image/webp", "inline")
         .await
         .map_err(|_| AppError::Internal("Presigner error".to_string()))?;
 
@@ -1118,7 +1299,7 @@ pub async fn get_public_share_thumbnail(
         .status(StatusCode::OK)
         .header("X-Accel-Redirect", internal_redirect_uri)
         .header("Content-Type", "image/webp")
-        .header("Cache-Control", "public, max-age=3600")
+        .header("Cache-Control", "private, no-store")
         .body(Body::empty())
         .unwrap())
 }
@@ -1128,22 +1309,26 @@ pub async fn get_public_share_thumbnail(
 /// Search users for sharing purposes (any authenticated user)
 pub async fn search_users_for_sharing(
     State(state): State<crate::AppState>,
-    Extension(_claims): Extension<Claims>,
+    Extension(claims): Extension<Claims>,
     Query(query): Query<UserSearchQuery>,
 ) -> Result<Json<Vec<UserSearchResult>>, AppError> {
-    let q = query.q.unwrap_or_default();
+    let q = query.q.unwrap_or_default().trim().to_string();
+    if q.len() > 100 {
+        return Err(AppError::BadRequest("Search query too long".to_string()));
+    }
+    if q.len() < 2 {
+        return Ok(Json(vec![]));
+    }
 
-    let mut db_query = Users::find();
-    if !q.is_empty() {
-        db_query = db_query.filter(
+    let users_list = Users::find()
+        .filter(users::Column::IsAdmin.eq(false))
+        .filter(users::Column::Id.ne(&claims.sub))
+        .filter(
             sea_orm::Condition::any()
                 .add(users::Column::Username.contains(&q))
                 .add(users::Column::Name.contains(&q)),
-        );
-    }
-
-    let users_list = db_query
-        .limit(20)
+        )
+        .limit(10)
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;

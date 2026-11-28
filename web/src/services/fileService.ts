@@ -168,7 +168,10 @@ export const fileService = {
     const jwt = localStorage.getItem("token");
     const headers: Record<string, string> = {};
     if (jwt) headers["Authorization"] = `Bearer ${jwt}`;
-    return fetch(`${BASE_URL}/share/${token}`, { headers }).then((r) => r.json());
+    return fetch(`${BASE_URL}/share/${token}`, {
+      credentials: "include",
+      headers,
+    }).then((r) => r.json());
   },
 
   verifySharePassword: (token: string, password: string) => {
@@ -177,31 +180,53 @@ export const fileService = {
     if (jwt) headers["Authorization"] = `Bearer ${jwt}`;
     return fetch(`${BASE_URL}/share/${token}/verify`, {
       method: "POST",
+      credentials: "include",
       headers,
       body: JSON.stringify({ password }),
-    }).then((r) => r.json());
+    }).then(async (r) => {
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        throw new Error(data.error || data.message || `HTTP ${r.status}`);
+      }
+      if (data.verified && data.access_token) {
+        sessionStorage.setItem(`share_access_${token}`, data.access_token);
+      }
+      return data;
+    });
   },
 
-  getShareDownloadUrl: (token: string) => {
+  getShareDownloadUrl: (token: string, fileId?: string, accessToken?: string) => {
     const jwt = localStorage.getItem("token");
-    return `${BASE_URL}/share/${token}/download${jwt ? `?auth_token=${jwt}` : ""}`;
-  },
-
-  getShareThumbnailUrl: (token: string, fileId?: string) => {
-    const jwt = localStorage.getItem("token");
-    let url = `${BASE_URL}/share/${token}/thumbnail`;
+    const storedAccess = accessToken || sessionStorage.getItem(`share_access_${token}`);
     const params = new URLSearchParams();
     if (fileId) params.append("file_id", fileId);
     if (jwt) params.append("auth_token", jwt);
+    if (storedAccess) params.append("access_token", storedAccess);
     const qs = params.toString();
-    return qs ? `${url}?${qs}` : url;
+    return `${BASE_URL}/share/${token}/download${qs ? `?${qs}` : ""}`;
   },
 
-  listSharedFolder: (token: string) => {
+  getShareThumbnailUrl: (token: string, fileId?: string, accessToken?: string) => {
     const jwt = localStorage.getItem("token");
+    const storedAccess = accessToken || sessionStorage.getItem(`share_access_${token}`);
+    const params = new URLSearchParams();
+    if (fileId) params.append("file_id", fileId);
+    if (jwt) params.append("auth_token", jwt);
+    if (storedAccess) params.append("access_token", storedAccess);
+    const qs = params.toString();
+    return `${BASE_URL}/share/${token}/thumbnail${qs ? `?${qs}` : ""}`;
+  },
+
+  listSharedFolder: (token: string, accessToken?: string) => {
+    const jwt = localStorage.getItem("token");
+    const storedAccess = accessToken || sessionStorage.getItem(`share_access_${token}`);
     const headers: Record<string, string> = {};
     if (jwt) headers["Authorization"] = `Bearer ${jwt}`;
-    return fetch(`${BASE_URL}/share/${token}/list`, { headers }).then((r) => r.json());
+    if (storedAccess) headers["X-Share-Access-Token"] = storedAccess;
+    return fetch(`${BASE_URL}/share/${token}/list`, {
+      credentials: "include",
+      headers,
+    }).then((r) => r.json());
   },
 
   // ── Bulk Download ───────────────────────────────────────

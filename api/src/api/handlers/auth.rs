@@ -1,18 +1,15 @@
 use crate::api::error::AppError;
 use crate::entities::{prelude::*, *};
 use crate::services::audit::{AuditEventType, AuditService};
-use crate::utils::auth::create_jwt;
+use crate::utils::auth::{AUTH_COOKIE_NAME, build_http_only_cookie, create_jwt};
 use argon2::{
     Argon2,
     password_hash::{PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
 };
 use axum::{
     Json,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-};
-use axum::{
-    extract::Query,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect},
 };
 use openidconnect::{
@@ -22,7 +19,6 @@ use openidconnect::{
 };
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde::{Deserialize, Serialize};
-use std::env;
 use utoipa::ToSchema;
 use uuid::Uuid;
 use validator::Validate;
@@ -35,8 +31,13 @@ pub struct AuthRequest {
         message = "Username must be between 3 and 50 characters"
     ))]
     pub username: String,
-    #[validate(length(min = 8, message = "Password must be at least 8 characters"))]
+    #[validate(length(
+        min = 8,
+        max = 128,
+        message = "Password must be between 8 and 128 characters"
+    ))]
     pub password: String,
+    #[validate(length(min = 1, max = 64, message = "Invalid captcha_id"))]
     pub captcha_id: String,
     pub captcha_answer: i32,
 }
@@ -59,7 +60,7 @@ pub async fn register(
     State(state): State<crate::AppState>,
     headers: HeaderMap,
     Json(payload): Json<AuthRequest>,
-) -> Result<(StatusCode, Json<AuthResponse>), AppError> {
+) -> Result<impl IntoResponse, AppError> {
     // Validate CAPTCHA first
     let ip = crate::api::handlers::captcha::extract_client_ip(&headers);
     crate::api::handlers::captcha::validate_captcha(
@@ -109,8 +110,8 @@ pub async fn register(
         .await;
 
     // Auto-login: generate JWT token for the new user
-    let secret = env::var("JWT_SECRET").unwrap_or_else(|_| "secret".to_string());
-    let token_str = create_jwt(&id, &secret).map_err(|e| AppError::Internal(e.to_string()))?;
+    let token_str =
+        create_jwt(&id, &state.config.jwt_secret).map_err(|e| AppError::Internal(e.to_string()))?;
 
     let token_id = Uuid::new_v4().to_string();
     let expires_at = chrono::Utc::now() + chrono::Duration::hours(24);
@@ -124,7 +125,12 @@ pub async fn register(
 
     token_model.insert(&state.db).await?;
 
-    Ok((StatusCode::CREATED, Json(AuthResponse { token: token_str })))
+    let cookie = build_http_only_cookie(AUTH_COOKIE_NAME, &token_str, 86400, Some(&headers));
+    Ok((
+        StatusCode::CREATED,
+        [(header::SET_COOKIE, cookie)],
+        Json(AuthResponse { token: token_str }),
+    ))
 }
 
 #[utoipa::path(
@@ -140,7 +146,16 @@ pub async fn login(
     State(state): State<crate::AppState>,
     headers: HeaderMap,
     Json(payload): Json<AuthRequest>,
-) -> Result<Json<AuthResponse>, AppError> {
+) -> Result<impl IntoResponse, AppError> {
+    if payload.username.is_empty()
+        || payload.username.len() > 50
+        || payload.password.is_empty()
+        || payload.password.len() > 128
+        || payload.captcha_id.len() > 64
+    {
+        return Err(AppError::BadRequest("Invalid input bounds".to_string()));
+    }
+
     // Validate CAPTCHA first
     let ip = crate::api::handlers::captcha::extract_client_ip(&headers);
     crate::api::handlers::captcha::validate_captcha(
@@ -186,7 +201,11 @@ pub async fn login(
 
     token_model.insert(&state.db).await?;
 
-    Ok(Json(AuthResponse { token: token_str }))
+    let cookie = build_http_only_cookie(AUTH_COOKIE_NAME, &token_str, 86400, Some(&headers));
+    Ok((
+        [(header::SET_COOKIE, cookie)],
+        Json(AuthResponse { token: token_str }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -498,8 +517,8 @@ pub async fn callback_oidc(
     // Ensure existing users have keys (Migration/Backfill)
     // No Key Backfill needed
 
-    let secret = env::var("JWT_SECRET").unwrap_or_else(|_| "secret".to_string());
-    let token_str = create_jwt(&user.id, &secret).map_err(|e| AppError::Internal(e.to_string()))?;
+    let token_str = create_jwt(&user.id, &state.config.jwt_secret)
+        .map_err(|e| AppError::Internal(e.to_string()))?;
 
     // Store token in DB
     let token_id = Uuid::new_v4().to_string();
@@ -514,11 +533,12 @@ pub async fn callback_oidc(
 
     token_model.insert(&state.db).await?;
 
-    // Redirect to frontend with token
+    // Redirect to frontend with token + HttpOnly session cookie
     let frontend_url =
         std::env::var("FRONTEND_URL").unwrap_or_else(|_| "http://localhost:5173".to_string());
-    Ok(Redirect::to(&format!(
-        "{}/?token={}",
-        frontend_url, token_str
-    )))
+    let cookie = build_http_only_cookie(AUTH_COOKIE_NAME, &token_str, 86400, None);
+    Ok((
+        [(header::SET_COOKIE, cookie)],
+        Redirect::to(&format!("{}/?token={}", frontend_url, token_str)),
+    ))
 }

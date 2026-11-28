@@ -1,12 +1,16 @@
 use crate::api::error::AppError;
 use crate::entities::{prelude::*, *};
-use crate::utils::auth::Claims;
+use crate::services::file_service::ensure_item_unlocked;
+use crate::services::share_service::ShareService;
+use crate::utils::auth::{
+    AUTH_COOKIE_NAME, Claims, build_http_only_cookie, extract_bearer_or_cookie, validate_jwt,
+};
 use axum::{
-    Extension, Json,
+    Extension,
     body::Body,
     extract::{Path, State},
-    http::{StatusCode, header},
-    response::Response,
+    http::{HeaderMap, Method, StatusCode, header},
+    response::{IntoResponse, Json, Response},
 };
 use chrono::Utc;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -74,6 +78,8 @@ pub async fn download_file(
         return Err(AppError::BadRequest("Cannot download a folder".to_string()));
     }
 
+    ensure_item_unlocked(&state.db, &user_file).await?;
+
     let storage_file_id = user_file
         .storage_file_id
         .clone()
@@ -113,7 +119,7 @@ pub async fn download_file(
         .storage
         .generate_presigned_url_raw(
             &storage_file.s3_key,
-            43200, // 12 hours
+            300, // 5 minutes
             &content_type,
             &content_disposition,
         )
@@ -156,7 +162,8 @@ pub async fn download_file(
     };
 
     // Resolve bandwidth limit from tier
-    let quota = crate::services::tier_service::TierService::get_user_quota(&state.db, &claims.sub).await?;
+    let quota =
+        crate::services::tier_service::TierService::get_user_quota(&state.db, &claims.sub).await?;
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         // Nginx internal redirect
@@ -170,8 +177,7 @@ pub async fn download_file(
         builder = builder.header("X-Accel-Limit-Rate", quota.bandwidth_limit_bps.to_string());
     }
 
-    Ok(builder.body(Body::empty())
-        .unwrap())
+    Ok(builder.body(Body::empty()).unwrap())
 }
 
 #[utoipa::path(
@@ -230,6 +236,8 @@ pub async fn get_thumbnail(
             "Cannot get thumbnail for a folder".to_string(),
         ));
     }
+
+    ensure_item_unlocked(&state.db, &user_file).await?;
 
     let storage_file_id = user_file
         .storage_file_id
@@ -308,9 +316,10 @@ pub async fn get_thumbnail(
 pub async fn generate_download_ticket(
     State(state): State<crate::AppState>,
     Extension(claims): Extension<Claims>,
+    headers: HeaderMap,
     Path(file_id): Path<String>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // 1. Verify file ownership or share access
+) -> Result<Response, AppError> {
+    // 1. Verify file ownership or download-permitted share access
     let user_file_result = UserFiles::find_by_id(file_id.clone())
         .filter(user_files::Column::UserId.eq(&claims.sub))
         .filter(user_files::Column::DeletedAt.is_null())
@@ -320,40 +329,42 @@ pub async fn generate_download_ticket(
     let user_file = if let Some(uf) = user_file_result {
         uf
     } else {
-        // Not owner. Check if it's shared with this user.
-        let is_shared = crate::services::share_service::ShareService::check_file_access(
-            &state.db,
-            &file_id,
-            &claims.sub,
-        )
-        .await?;
+        let perm = ShareService::get_effective_permission(&state.db, &file_id, &claims.sub).await?;
 
-        if is_shared {
-            UserFiles::find_by_id(file_id.clone())
+        match perm.as_deref() {
+            Some("download") => UserFiles::find_by_id(file_id.clone())
                 .filter(user_files::Column::DeletedAt.is_null())
                 .one(&state.db)
                 .await?
-                .ok_or(AppError::NotFound("File not found".to_string()))?
-        } else {
-            return Err(AppError::NotFound(
-                "File not found or access denied".to_string(),
-            ));
+                .ok_or(AppError::NotFound("File not found".to_string()))?,
+            Some(_) => {
+                return Err(AppError::Forbidden(
+                    "Download ticket is not permitted for view-only shares".to_string(),
+                ));
+            }
+            None => {
+                return Err(AppError::NotFound(
+                    "File not found or access denied".to_string(),
+                ));
+            }
         }
     };
 
-    // Generate ticket for backward compat
-    let ticket = Uuid::new_v4().to_string();
-    let expiry = Utc::now() + chrono::Duration::hours(12);
+    if user_file.is_folder {
+        return Err(AppError::BadRequest(
+            "Cannot generate download ticket for a folder".to_string(),
+        ));
+    }
 
-    // Get user quota for bandwidth limit
-    let quota = crate::services::tier_service::TierService::get_user_quota(&state.db, &claims.sub).await?;
-    let bandwidth_limit = if quota.bandwidth_limit_bps > 0 { Some(quota.bandwidth_limit_bps) } else { None };
+    ensure_item_unlocked(&state.db, &user_file).await?;
 
-    state
-        .download_tickets
-        .insert(ticket.clone(), (file_id.clone(), expiry, bandwidth_limit));
+    if user_file
+        .expires_at
+        .is_some_and(|expires| Utc::now() > expires)
+    {
+        return Err(AppError::Gone("File has expired".to_string()));
+    }
 
-    // Generate presigned URL (12 hours)
     let storage_file_id = user_file
         .storage_file_id
         .clone()
@@ -364,7 +375,6 @@ pub async fn generate_download_ticket(
         .await?
         .ok_or(AppError::NotFound("Storage file not found".to_string()))?;
 
-    // Check virus scan
     if matches!(storage_file.scan_status.as_deref(), Some("infected")) {
         return Err(AppError::Forbidden(format!(
             "File is infected with malware: {}",
@@ -378,20 +388,54 @@ pub async fn generate_download_ticket(
     let (_content_type, _content_disposition) =
         resolve_file_headers(&user_file.filename, &storage_file, false);
 
-    // Generate a public URL pointing to the download endpoint with ticket
+    // Short-lived (5 min), user-bound ticket
+    let ticket = Uuid::new_v4().to_string();
+    let expiry = Utc::now() + chrono::Duration::minutes(5);
+
+    let quota =
+        crate::services::tier_service::TierService::get_user_quota(&state.db, &claims.sub).await?;
+    let bandwidth_limit = if quota.bandwidth_limit_bps > 0 {
+        Some(quota.bandwidth_limit_bps)
+    } else {
+        None
+    };
+
+    state.download_tickets.insert(
+        ticket.clone(),
+        crate::DownloadTicket {
+            file_id: file_id.clone(),
+            user_id: claims.sub.clone(),
+            expires_at: expiry,
+            bandwidth_limit,
+            is_archive: false,
+        },
+    );
+
     let public_url = format!("/api/download/{}", ticket);
 
     tracing::info!(
-        "📎 Ticket generated for file_id={} user={}",
+        "Ticket generated for file_id={} user={}",
         file_id,
         claims.sub
     );
 
-    Ok(Json(serde_json::json!({
+    let mut response = Json(serde_json::json!({
         "ticket": ticket,
         "url": public_url,
         "expires_at": expiry
-    })))
+    }))
+    .into_response();
+
+    if let Some(raw_token) = extract_bearer_or_cookie(&headers, None, AUTH_COOKIE_NAME)
+        && let Ok(cookie_val) =
+            build_http_only_cookie(AUTH_COOKIE_NAME, &raw_token, 86400, Some(&headers)).parse()
+    {
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, cookie_val);
+    }
+
+    Ok(response)
 }
 
 #[utoipa::path(
@@ -407,29 +451,69 @@ pub async fn generate_download_ticket(
 )]
 pub async fn download_file_with_ticket(
     State(state): State<crate::AppState>,
+    method: Method,
+    headers: HeaderMap,
     Path(ticket): Path<String>,
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Response, AppError> {
-    let (file_id, _, bandwidth_limit) = {
-        if let Some(entry) = state.download_tickets.get(&ticket) {
-            let (fid, exp, bl) = entry.value();
-            if *exp < Utc::now() {
-                return Err(AppError::Forbidden("Ticket expired".to_string()));
-            }
-            (fid.clone(), *exp, *bl)
-        } else {
+    let raw_token = extract_bearer_or_cookie(
+        &headers,
+        query.get("token").map(|s| s.as_str()),
+        AUTH_COOKIE_NAME,
+    )
+    .ok_or_else(|| {
+        AppError::Unauthorized("Authentication required to redeem download ticket".to_string())
+    })?;
+
+    let claims = validate_jwt(&raw_token, &state.config.jwt_secret).map_err(|_| {
+        AppError::Unauthorized("Invalid or expired authentication token".to_string())
+    })?;
+
+    let ticket_data = {
+        let Some(entry) = state.download_tickets.get(&ticket) else {
             return Err(AppError::Forbidden("Invalid ticket".to_string()));
-        }
+        };
+        entry.value().clone()
     };
 
-    if file_id.starts_with("archive_") {
-        let archive_id = file_id.trim_start_matches("archive_").to_string();
+    if ticket_data.expires_at < Utc::now() {
+        state.download_tickets.remove(&ticket);
+        return Err(AppError::Forbidden("Ticket expired".to_string()));
+    }
+
+    if ticket_data.user_id != claims.sub {
+        return Err(AppError::Forbidden(
+            "Ticket does not belong to current user".to_string(),
+        ));
+    }
+
+    let force_download = query.contains_key("download") || query.contains_key("dl");
+    let has_range = headers.contains_key(header::RANGE);
+    let single_use = !has_range
+        || force_download
+        || method == Method::POST
+        || ticket_data.is_archive
+        || ticket_data.file_id.starts_with("archive_");
+
+    if ticket_data.is_archive || ticket_data.file_id.starts_with("archive_") {
+        let archive_id = ticket_data
+            .file_id
+            .trim_start_matches("archive_")
+            .to_string();
         let archive = crate::entities::download_archives::Entity::find_by_id(archive_id)
             .one(&state.db)
             .await?
             .ok_or(AppError::NotFound(
                 "Archive not found or deleted".to_string(),
             ))?;
+
+        if archive.user_id != claims.sub {
+            return Err(AppError::Forbidden("Archive access denied".to_string()));
+        }
+
+        if Utc::now() > archive.expires_at {
+            return Err(AppError::Gone("Archive has expired".to_string()));
+        }
 
         let s3_key = archive
             .s3_key
@@ -440,14 +524,14 @@ pub async fn download_file_with_ticket(
         let encoded_filename = utf8_percent_encode(&archive.filename, NON_ALPHANUMERIC).to_string();
         let content_disposition = format!(
             "attachment; filename=\"{}\"; filename*=UTF-8''{}",
-            &archive.filename, encoded_filename
+            archive.filename, encoded_filename
         );
 
         let presigned_url = state
             .storage
             .generate_presigned_url_raw(
                 s3_key,
-                43200, // 12 hours
+                300, // 5 minutes
                 &content_type,
                 &content_disposition,
             )
@@ -464,17 +548,21 @@ pub async fn download_file_with_ticket(
         let q = url.query().unwrap_or("");
         let internal_redirect_uri = format!("/minio_protected{}?{}", path, q);
 
+        if single_use {
+            state.download_tickets.remove(&ticket);
+        }
+
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header("X-Accel-Redirect", internal_redirect_uri)
             .header(header::CONTENT_TYPE, content_type)
             .header(header::CONTENT_DISPOSITION, content_disposition)
-            .header(header::CACHE_CONTROL, "private, max-age=3600")
+            .header(header::CACHE_CONTROL, "private, no-store")
             .body(Body::empty())
             .unwrap());
     }
 
-    let user_file = UserFiles::find_by_id(file_id.clone())
+    let user_file = UserFiles::find_by_id(ticket_data.file_id.clone())
         .filter(user_files::Column::DeletedAt.is_null())
         .one(&state.db)
         .await?
@@ -483,6 +571,18 @@ pub async fn download_file_with_ticket(
     if user_file.is_folder {
         return Err(AppError::BadRequest("Cannot download a folder".to_string()));
     }
+
+    if user_file.user_id != claims.sub {
+        let perm =
+            ShareService::get_effective_permission(&state.db, &user_file.id, &claims.sub).await?;
+        if perm.as_deref() != Some("download") {
+            return Err(AppError::Forbidden(
+                "Download permission revoked or view-only".to_string(),
+            ));
+        }
+    }
+
+    ensure_item_unlocked(&state.db, &user_file).await?;
 
     let storage_file_id = user_file
         .storage_file_id
@@ -512,7 +612,6 @@ pub async fn download_file_with_ticket(
     }
 
     // Generate presigned URL and redirect
-    let force_download = query.contains_key("download") || query.contains_key("dl");
     let (content_type, content_disposition) =
         resolve_file_headers(&user_file.filename, &storage_file, force_download);
 
@@ -520,7 +619,7 @@ pub async fn download_file_with_ticket(
         .storage
         .generate_presigned_url_raw(
             &storage_file.s3_key,
-            43200, // 12 hours
+            300, // 5 minutes
             &content_type,
             &content_disposition,
         )
@@ -541,6 +640,10 @@ pub async fn download_file_with_ticket(
     let query_str = url.query().unwrap_or("");
     let internal_redirect_uri = format!("/minio_protected{}?{}", path, query_str);
 
+    if single_use {
+        state.download_tickets.remove(&ticket);
+    }
+
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         // Nginx internal redirect
@@ -548,16 +651,13 @@ pub async fn download_file_with_ticket(
         // Content headers for the client
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_DISPOSITION, content_disposition)
-        // Cache for ticket duration approx? Or strict validation.
-        // We'll trust the browser cache for a bit if needed.
-        .header(header::CACHE_CONTROL, "private, max-age=3600");
+        .header(header::CACHE_CONTROL, "private, no-store");
 
-    if let Some(limit) = bandwidth_limit {
+    if let Some(limit) = ticket_data.bandwidth_limit {
         builder = builder.header("X-Accel-Limit-Rate", limit.to_string());
     }
 
-    Ok(builder.body(Body::empty())
-        .unwrap())
+    Ok(builder.body(Body::empty()).unwrap())
 }
 
 /// Resolve content-type and content-disposition for a file.

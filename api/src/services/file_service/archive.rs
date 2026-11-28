@@ -21,23 +21,34 @@ impl FileService {
         let archive_id = Uuid::new_v4().to_string();
 
         let file_count = item_ids.len();
+        if file_count == 0 {
+            return Err(AppError::BadRequest("No items selected".to_string()));
+        }
         if file_count > MAX_ARCHIVE_ITEMS {
             return Err(AppError::BadRequest(format!(
                 "Maximum {} items per request",
                 MAX_ARCHIVE_ITEMS
             )));
         }
-        let filename = if file_count == 1 {
-            // Check if it's a folder
-            let item = UserFiles::find_by_id(&item_ids[0])
-                .filter(user_files::Column::UserId.eq(user_id))
-                .filter(user_files::Column::DeletedAt.is_null())
-                .one(&self.db)
-                .await
-                .map_err(|e| AppError::Internal(e.to_string()))?
-                .ok_or_else(|| AppError::NotFound("Item not found".to_string()))?;
 
-            format!("{}.zip", item.filename)
+        let requested_items = UserFiles::find()
+            .filter(user_files::Column::Id.is_in(item_ids.clone()))
+            .filter(user_files::Column::UserId.eq(user_id))
+            .filter(user_files::Column::DeletedAt.is_null())
+            .all(&self.db)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        if requested_items.is_empty() {
+            return Err(AppError::NotFound("Item not found".to_string()));
+        }
+
+        for item in &requested_items {
+            super::ensure_item_unlocked(&self.db, item).await?;
+        }
+
+        let filename = if file_count == 1 {
+            format!("{}.zip", requested_items[0].filename)
         } else {
             "archive.zip".to_string()
         };
@@ -182,6 +193,9 @@ impl FileService {
                 .await?;
 
             for item in items {
+                if item.is_locked {
+                    continue;
+                }
                 if visited.contains(&item.id) {
                     continue;
                 }

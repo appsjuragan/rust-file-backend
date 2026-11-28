@@ -27,15 +27,20 @@ interface PublicFileEntry {
   has_thumbnail: boolean;
 }
 
-const MediaViewer: React.FC<{ info: any; token: string; fileId?: string }> = ({
-  info,
-  token,
-  fileId,
-}) => {
-  let downloadUrl = fileService.getShareDownloadUrl(token);
-  if (fileId) {
-    downloadUrl += (downloadUrl.includes("?") ? "&" : "?") + `file_id=${encodeURIComponent(fileId)}`;
-  }
+const MediaViewer: React.FC<{
+  info: any;
+  token: string;
+  fileId?: string;
+  permission?: string;
+  accessToken?: string;
+}> = ({ info, token, fileId, permission = "download", accessToken }) => {
+  const canDownload = permission === "download";
+  const downloadUrl = canDownload
+    ? fileService.getShareDownloadUrl(token, fileId, accessToken)
+    : "";
+  const thumbnailUrl = info.has_thumbnail
+    ? fileService.getShareThumbnailUrl(token, fileId, accessToken)
+    : "";
   const mime = info.mime_type;
   const [textContent, setTextContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -72,9 +77,9 @@ const MediaViewer: React.FC<{ info: any; token: string; fileId?: string }> = ({
   };
 
   useEffect(() => {
-    if (isTextLike(mime, info.filename, info.size)) {
+    if (canDownload && isTextLike(mime, info.filename, info.size)) {
       setLoading(true);
-      fetch(downloadUrl)
+      fetch(downloadUrl, { credentials: "include" })
         .then((res) => res.text())
         .then((text) => {
           setTextContent(text);
@@ -87,7 +92,36 @@ const MediaViewer: React.FC<{ info: any; token: string; fileId?: string }> = ({
     } else {
       setTextContent(null);
     }
-  }, [mime, downloadUrl, info.filename]);
+  }, [canDownload, mime, downloadUrl, info.filename]);
+
+  if (!canDownload) {
+    return (
+      <div
+        className="rfm-share-media-container flex flex-col items-center justify-center gap-4 p-6"
+        onContextMenu={(e) => e.preventDefault()}
+      >
+        {thumbnailUrl ? (
+          <img
+            src={thumbnailUrl}
+            alt={info.filename}
+            className="rfm-share-media-preview"
+            onContextMenu={(e) => e.preventDefault()}
+            draggable={false}
+          />
+        ) : (
+          <div className="p-6 bg-stone-50 dark:bg-slate-800/30 rounded-2xl border border-stone-100 dark:border-slate-800 flex flex-col items-center gap-3 text-center">
+            <Eye className="w-10 h-10 text-teal-500/80" />
+            <span className="text-xs font-bold uppercase tracking-wider text-stone-500 dark:text-slate-300">
+              View-Only Share
+            </span>
+            <p className="text-xs text-stone-400 max-w-xs">
+              File downloads are disabled for this view-only share link.
+            </p>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   if (!mime) return null;
 
@@ -197,6 +231,9 @@ export const PublicSharePage: React.FC = () => {
   const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isAuthorized, setIsAuthorized] = useState(false);
+  const [shareAccessToken, setShareAccessToken] = useState<string | undefined>(() =>
+    token ? sessionStorage.getItem(`share_access_${token}`) || undefined : undefined,
+  );
   const [password, setPassword] = useState("");
   const [viewingItem, setViewingItem] = useState<any | null>(null);
 
@@ -264,14 +301,14 @@ export const PublicSharePage: React.FC = () => {
 
   const fetchFolderContents = useCallback(async () => {
     try {
-      const data = await fileService.listSharedFolder(token);
+      const data = await fileService.listSharedFolder(token, shareAccessToken);
       if (Array.isArray(data)) {
         setFolderContents(data);
       }
     } catch (err) {
       console.error("Failed to list folder contents", err);
     }
-  }, [token]);
+  }, [token, shareAccessToken]);
 
   useEffect(() => {
     if (token) {
@@ -298,24 +335,28 @@ export const PublicSharePage: React.FC = () => {
       setError(null);
       const result = await fileService.verifySharePassword(token, pwd);
       if (result.verified) {
+        if (result.access_token) {
+          setShareAccessToken(result.access_token);
+        }
         setPassword(pwd);
         setIsAuthorized(true);
       } else {
         setError("Incorrect password");
       }
     } catch (err: any) {
-      setError("Failed to verify password");
+      setError(err?.message || "Failed to verify password");
     } finally {
       setVerifying(false);
     }
   };
 
-  const handleDownload = (fileId?: string, filename?: string) => {
-    let downloadUrl = fileService.getShareDownloadUrl(token);
-    if (fileId) {
-      downloadUrl += (downloadUrl.includes("?") ? "&" : "?") + `file_id=${encodeURIComponent(fileId)}`;
-    }
-    window.location.href = downloadUrl;
+  const handleDownload = (fileId?: string, _filename?: string) => {
+    if (shareInfo?.permission !== "download") return;
+    window.location.href = fileService.getShareDownloadUrl(
+      token,
+      fileId,
+      shareAccessToken,
+    );
   };
 
   if (loading) {
@@ -458,6 +499,8 @@ export const PublicSharePage: React.FC = () => {
                     info={viewingItem}
                     token={token}
                     fileId={viewingItem.id}
+                    permission={shareInfo.permission}
+                    accessToken={shareAccessToken}
                   />
 
                   <div className="flex flex-col items-center gap-4 mt-6">
@@ -511,7 +554,7 @@ export const PublicSharePage: React.FC = () => {
                               />
                             ) : item.has_thumbnail ? (
                               <img
-                                src={fileService.getShareThumbnailUrl(token, item.id)}
+                                src={fileService.getShareThumbnailUrl(token, item.id, shareAccessToken)}
                                 alt={item.filename}
                                 className="rfm-share-file-thumbnail-img"
                                 loading="lazy"
@@ -557,7 +600,12 @@ export const PublicSharePage: React.FC = () => {
                     shareInfo?.filename,
                     shareInfo?.size,
                   ) ? (
-                    <MediaViewer info={shareInfo} token={token} />
+                    <MediaViewer
+                      info={shareInfo}
+                      token={token}
+                      permission={shareInfo.permission}
+                      accessToken={shareAccessToken}
+                    />
                   ) : (
                     <div className="p-8 bg-stone-50 dark:bg-slate-800/20 rounded-[2rem] border border-stone-100 dark:border-slate-800/50 flex flex-col items-center gap-4">
                       <File className="w-12 h-12 text-stone-300" />

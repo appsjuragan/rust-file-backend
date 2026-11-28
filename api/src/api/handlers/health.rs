@@ -1,5 +1,5 @@
 use crate::AppState;
-use axum::{Json, extract::State, response::IntoResponse};
+use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -8,37 +8,42 @@ pub struct HealthResponse {
     pub status: String,
     pub database: String,
     pub storage: String,
-    pub version: String,
 }
 
 #[utoipa::path(
     get,
     path = "/health",
     responses(
-        (status = 200, description = "System health status", body = HealthResponse)
+        (status = 200, description = "System health status", body = HealthResponse),
+        (status = 503, description = "System degraded")
     ),
     tag = "system"
 )]
 pub async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
-    let db_status = if state.db.ping().await.is_ok() {
+    let db_ok = state.db.ping().await.is_ok();
+    let db_status = if db_ok { "connected" } else { "disconnected" };
+
+    let storage_ok = state.storage.file_exists("health-check").await.is_ok();
+    let storage_status = if storage_ok {
         "connected"
     } else {
         "disconnected"
     };
 
-    let storage_status = if state.storage.file_exists("health-check").await.is_ok() {
-        "connected"
+    let status_code = if db_ok && storage_ok {
+        StatusCode::OK
     } else {
-        // MinIO might return 404 for non-existent file, which is fine for connectivity check
-        "connected"
+        StatusCode::SERVICE_UNAVAILABLE
     };
 
-    Json(HealthResponse {
-        status: "ok".to_string(),
-        database: db_status.to_string(),
-        storage: storage_status.to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-    })
+    (
+        status_code,
+        Json(HealthResponse {
+            status: if db_ok && storage_ok { "ok" } else { "degraded" }.to_string(),
+            database: db_status.to_string(),
+            storage: storage_status.to_string(),
+        }),
+    )
 }
 #[utoipa::path(
     get,

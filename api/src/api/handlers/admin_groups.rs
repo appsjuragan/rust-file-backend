@@ -65,9 +65,23 @@ pub async fn create_group(
 ) -> Result<Json<GroupResponse>, AppError> {
     check_admin(&state, &claims).await?;
 
+    let name = payload.name.trim();
+    if name.is_empty() || name.len() > 100 {
+        return Err(AppError::BadRequest(
+            "Group name must be between 1 and 100 characters".to_string(),
+        ));
+    }
+    if let Some(ref desc) = payload.description
+        && desc.len() > 500
+    {
+        return Err(AppError::BadRequest(
+            "Group description cannot exceed 500 characters".to_string(),
+        ));
+    }
+
     let new_group = user_groups::ActiveModel {
         id: Set(Uuid::new_v4().to_string()),
-        name: Set(payload.name.clone()),
+        name: Set(name.to_string()),
         description: Set(payload.description.clone()),
         ..Default::default()
     };
@@ -189,7 +203,13 @@ pub async fn search_users(
     Extension(claims): Extension<Claims>,
 ) -> Result<Json<Vec<UserSearchResponse>>, AppError> {
     check_admin(&state, &claims).await?;
-    let q = params.get("q").cloned().unwrap_or_default();
+    let q = params
+        .get("q")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if q.len() > 100 {
+        return Err(AppError::BadRequest("Search query too long".to_string()));
+    }
 
     let mut query = Users::find();
     if !q.is_empty() {
