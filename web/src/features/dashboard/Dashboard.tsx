@@ -74,6 +74,7 @@ export default function Dashboard({ onLogout }: DashboardProps) {
   const [editName, setEditName] = useState("");
   const [editEmail, setEditEmail] = useState("");
   const [editPassword, setEditPassword] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
   const [editPin, setEditPin] = useState("");
   const [adminGroupsModalVisible, setAdminGroupsModalVisible] = useState(false);
   const [adminCacheSettingsModalVisible, setAdminCacheSettingsModalVisible] = useState(false);
@@ -169,6 +170,7 @@ export default function Dashboard({ onLogout }: DashboardProps) {
         name: editName || undefined,
         email: editEmail || undefined,
         password: editPassword || undefined,
+        current_password: editPassword ? currentPassword : undefined,
       });
       if (editPin) {
         await userService.setLockPassphrase({ passphrase: editPin });
@@ -326,6 +328,8 @@ export default function Dashboard({ onLogout }: DashboardProps) {
         setEditEmail={setEditEmail}
         editPassword={editPassword}
         setEditPassword={setEditPassword}
+        currentPassword={currentPassword}
+        setCurrentPassword={setCurrentPassword}
         trashCleanupDays={trashCleanupDays}
         setTrashCleanupDays={setTrashCleanupDays}
         editPin={editPin}

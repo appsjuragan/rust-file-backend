@@ -181,10 +181,6 @@ pub fn create_app(state: AppState) -> Router {
             get(api::handlers::users::get_avatar),
         )
         .route("/health", get(api::handlers::health::health_check))
-        .route(
-            "/system/validation-rules",
-            get(api::handlers::health::get_validation_rules),
-        )
         .route("/captcha", get(api::handlers::captcha::generate_captcha))
         .route("/register", post(api::handlers::auth::register))
         .route("/login", post(api::handlers::auth::login))
@@ -230,6 +226,10 @@ pub fn create_app(state: AppState) -> Router {
 
     // Protected routes
     let protected_routes = Router::new()
+        .route(
+            "/system/validation-rules",
+            get(api::handlers::health::get_validation_rules),
+        )
         .route("/pre-check", post(api::handlers::files::pre_check_dedup))
         .route("/files/link", post(api::handlers::files::link_file))
         .route(

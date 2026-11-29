@@ -1343,19 +1343,17 @@ pub async fn search_users_for_sharing(
     if q.len() > 100 {
         return Err(AppError::BadRequest("Search query too long".to_string()));
     }
-    if q.len() < 2 {
+    if q.is_empty() {
         return Ok(Json(vec![]));
     }
 
+    // Exact username match only: a prefix/substring search is a username
+    // existence oracle for any authenticated account.
     let users_list = Users::find()
         .filter(users::Column::IsAdmin.eq(false))
         .filter(users::Column::Id.ne(&claims.sub))
-        .filter(
-            sea_orm::Condition::any()
-                .add(users::Column::Username.contains(&q))
-                .add(users::Column::Name.contains(&q)),
-        )
-        .limit(10)
+        .filter(users::Column::Username.eq(&q))
+        .limit(1)
         .all(&state.db)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;

@@ -6,7 +6,7 @@ use crate::utils::auth::{
 };
 use argon2::{
     Argon2,
-    password_hash::{PasswordHasher, SaltString, rand_core::OsRng},
+    password_hash::{PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
 };
 use axum::{
     Extension, Json,
@@ -87,6 +87,8 @@ pub struct UpdateProfileRequest {
         message = "Password must be between 8 and 128 characters"
     ))]
     pub password: Option<String>,
+    /// Required whenever `password` is set: proof the caller holds the current secret.
+    pub current_password: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -155,6 +157,7 @@ pub async fn update_profile(
         .map_err(|e| AppError::Internal(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
+    let current_hash = user.password_hash.clone();
     let mut active: users::ActiveModel = user.into();
 
     if let Some(email) = payload.email {
@@ -166,8 +169,23 @@ pub async fn update_profile(
     if let Some(password) = payload.password
         && !password.is_empty()
     {
-        let salt = SaltString::generate(&mut OsRng);
+        // Re-authenticate before rotating the credential. Accounts without a
+        // password (e.g. OIDC-only) have nothing to verify, so may set one.
         let argon2 = Argon2::default();
+        if let Some(ref current_hash) = current_hash {
+            let current = payload.current_password.clone().ok_or_else(|| {
+                AppError::BadRequest("current_password is required to change password".to_string())
+            })?;
+            argon2
+                .verify_password(
+                    current.as_bytes(),
+                    &argon2::PasswordHash::new(current_hash).map_err(|_| {
+                        AppError::Internal("Stored password hash is invalid".to_string())
+                    })?,
+                )
+                .map_err(|_| AppError::BadRequest("current_password is incorrect".to_string()))?;
+        }
+        let salt = SaltString::generate(&mut OsRng);
         let password_hash = argon2
             .hash_password(password.as_bytes(), &salt)
             .map_err(|e| AppError::Internal(e.to_string()))?

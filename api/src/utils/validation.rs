@@ -159,6 +159,49 @@ pub fn sanitize_filename(filename: &str, rules: &ValidationRules) -> Result<Stri
         })
         .collect();
 
+    // Check for blocked extensions. Decode percent-escapes and strip trailing
+    // dots/spaces first so "x.exe.", "x.exe%2E" or "x%2Eexe" cannot slip past.
+    let decoded = percent_decode(name);
+    let trimmed_name = decoded.trim_end_matches(['.', ' ']);
+    if let Some(ext) = Path::new(trimmed_name).extension().and_then(|e| e.to_str()) {
+        let ext_lower = ext.to_lowercase();
+        if rules.blocked_extensions.contains(&ext_lower) {
+            return Err(anyhow!(ValidationError {
+                code: "BLOCKED_EXTENSION",
+                message: format!("File extension '.{}' is not allowed", ext_lower),
+            }));
+        }
+    }
+    // Also inspect the raw name so a partial decode leaves no gap
+    if let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) {
+        let ext_lower = ext.to_lowercase();
+        if rules.blocked_extensions.contains(&ext_lower) {
+            return Err(anyhow!(ValidationError {
+                code: "BLOCKED_EXTENSION",
+                message: format!("File extension '.{}' is not allowed", ext_lower),
+            }));
+        }
+    }
+
+    // Names ending in a dot/space are dropped or rewritten by Windows/macOS, so
+    // the effective extension differs from what was validated: reject them.
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err(anyhow!(ValidationError {
+            code: "INVALID_FILENAME",
+            message: "Filename cannot end with a dot or space".to_string(),
+        }));
+    }
+
+    // Percent-escapes that decode to a dot (e.g. "%2E") are a path-fragment
+    // smuggling vector; reject rather than guess at the browser's decoding.
+    let lower = name.to_lowercase();
+    if lower.contains("%2e") || lower.contains("%00") {
+        return Err(anyhow!(ValidationError {
+            code: "INVALID_FILENAME",
+            message: "Filename cannot contain percent-encoded dots or NUL".to_string(),
+        }));
+    }
+
     // Limit length safely for UTF-8
     let sanitized = if sanitized.len() > 255 {
         let mut end = 255;
@@ -170,17 +213,6 @@ pub fn sanitize_filename(filename: &str, rules: &ValidationRules) -> Result<Stri
         sanitized
     };
 
-    // Check for blocked extensions
-    if let Some(ext) = Path::new(&sanitized).extension().and_then(|e| e.to_str()) {
-        let ext_lower = ext.to_lowercase();
-        if rules.blocked_extensions.contains(&ext_lower) {
-            return Err(anyhow!(ValidationError {
-                code: "BLOCKED_EXTENSION",
-                message: format!("File extension '.{}' is not allowed", ext_lower),
-            }));
-        }
-    }
-
     // Prevent hidden files
     if sanitized.starts_with('.') {
         return Err(anyhow!(ValidationError {
@@ -190,6 +222,26 @@ pub fn sanitize_filename(filename: &str, rules: &ValidationRules) -> Result<Stri
     }
 
     Ok(sanitized)
+}
+
+/// Minimal percent-decoding for filename inspection (non-hex sequences kept verbatim).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = &s[i + 1..i + 3];
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Checks magic bytes to verify actual file type matches claimed type
@@ -356,18 +408,25 @@ pub fn inspect_content_security(header: &[u8], mime_type: &str) -> Result<()> {
         .iter()
         .map(|b| b.to_ascii_lowercase())
         .collect::<Vec<u8>>();
-    let sample_str = String::from_utf8_lossy(&sample_lower);
+    let sample_str = String::from_utf8_lossy(&sample_lower).into_owned();
+    // Decode HTML entities (numeric and the common named ones) so obfuscated
+    // payloads like "&lt;script&gt;" or "&#106;avascript:" are still caught.
+    let sample_str = decode_html_entities(&sample_str);
 
     // Block common XSS vectors in uploaded files
     // Note: This is an aggressive filter.
     let dangerous_patterns = [
         "<script",
+        "<svg",
+        "<iframe",
+        "<object",
+        "<embed",
+        "<html",
+        "<body",
         "javascript:",
         "vbscript:",
-        "onload=",
-        "onerror=",
-        "onclick=",
-        "onmouseover=",
+        "srcdoc=",
+        "data:text/html",
     ];
 
     for pattern in dangerous_patterns {
@@ -380,6 +439,15 @@ pub fn inspect_content_security(header: &[u8], mime_type: &str) -> Result<()> {
                 ),
             }));
         }
+    }
+
+    // Generic inline event handler: on<name> [whitespace] = (covers onload,
+    // onerror, ontoggle, onanimationstart and anything not in the list above)
+    if has_inline_event_handler(&sample_str) {
+        return Err(anyhow!(ValidationError {
+            code: "POTENTIAL_SCRIPT_INJECTION",
+            message: "File contains an inline event handler".to_string(),
+        }));
     }
 
     // Entropy Check
@@ -405,6 +473,83 @@ pub fn inspect_content_security(header: &[u8], mime_type: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Decode the HTML entities an attacker would plausibly use to evade a literal
+/// pattern scan: numeric (`&#106;`, `&#x6A;`) plus a small named set.
+fn decode_html_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        rest = &rest[pos..];
+        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..end];
+        let decoded = if let Some(num) = entity
+            .strip_prefix("#x")
+            .or_else(|| entity.strip_prefix("#X"))
+        {
+            u32::from_str_radix(num, 16).ok().and_then(char::from_u32)
+        } else if let Some(num) = entity.strip_prefix('#') {
+            num.parse::<u32>().ok().and_then(char::from_u32)
+        } else {
+            match entity {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => None,
+            }
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Detects `on<name> =` inline event handlers, tolerant of whitespace between
+/// the attribute name, `=` and the value. The handler must start at a word
+/// boundary so words like "connection=" are not flagged.
+fn has_inline_event_handler(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if !bytes[i..].starts_with(b"on") {
+            continue;
+        }
+        if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            continue;
+        }
+        let mut j = i + 2;
+        while j < bytes.len()
+            && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b'_')
+        {
+            j += 1;
+        }
+        if j - (i + 2) < 2 {
+            continue;
+        }
+        if s[j..].trim_start().starts_with('=') {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -489,6 +634,61 @@ mod tests {
 
         // Hidden files
         assert!(sanitize_filename(".htaccess", &rules).is_err());
+    }
+
+    #[test]
+    fn test_sanitize_filename_extension_evasion() {
+        let rules = get_test_rules();
+        for name in [
+            "x.exe.",
+            "x.exe ",
+            "x%2Eexe",
+            "x.exe%00.txt",
+            "x%2Etxt",
+            "x%00",
+        ] {
+            assert!(
+                sanitize_filename(name, &rules).is_err(),
+                "{name} must be rejected"
+            );
+        }
+        // Windows alternate-data-stream / separator tricks are neutralised
+        // by sanitising, and a blocked extension after them is still caught.
+        assert_eq!(
+            sanitize_filename("x.exe:.jpg", &rules).unwrap(),
+            "x.exe_.jpg"
+        );
+        assert!(sanitize_filename("x.jpg:.exe", &rules).is_err());
+    }
+
+    #[test]
+    fn test_inspect_content_security_encoded_payloads() {
+        for payload in [
+            &b"<script>alert(1)</script>"[..],
+            b"&lt;script&gt;alert(1)&lt;/script&gt;",
+            b"&#106;avascript:alert(1)",
+            b"<iframe srcdoc=\"&lt;script&gt;alert(1)&lt;/script&gt;\">",
+            b"<details open ontoggle=alert(1)>",
+            b"<img src=x onerror\n=\nalert(1)>",
+            b"<body onload = \"alert(1)\">",
+        ] {
+            assert!(
+                inspect_content_security(payload, "").is_err(),
+                "must flag: {:?}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+        for benign in [
+            &b"Connection=keep-alive\r\nHost: example.com"[..],
+            b"only one side of the story = 42",
+            b"Tom & Jerry; on the menu = fun",
+        ] {
+            assert!(
+                inspect_content_security(benign, "").is_ok(),
+                "must not flag: {:?}",
+                String::from_utf8_lossy(benign)
+            );
+        }
     }
 
     #[test]

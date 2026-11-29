@@ -313,6 +313,16 @@ impl ShareService {
                 break;
             }
 
+            // A share on a folder sitting in the trash must not keep granting
+            // access to the files it used to contain.
+            if depth > 0 {
+                let node = UserFiles::find_by_id(&current_id).one(db).await?;
+                match node {
+                    Some(f) if f.deleted_at.is_none() => {}
+                    _ => break,
+                }
+            }
+
             let level_shares = ShareLinks::find()
                 .filter(
                     Condition::all()

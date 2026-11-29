@@ -146,7 +146,18 @@ impl FileService {
                 buffer
             };
 
-            // 2. Metadata Analysis
+            // 2. Content guard: chunked uploads skip validate_upload, so apply the
+            //    script inspection here for every new object. Empty MIME keeps the
+            //    text-only entropy heuristic from rejecting high-entropy binaries.
+            crate::utils::validation::inspect_content_security(&bytes, "")
+                .map_err(|e| AppError::BadRequest(e.to_string()))?;
+            if crate::utils::validation::is_executable_content(&bytes) {
+                return Err(AppError::BadRequest(
+                    "Executable content is not allowed".to_string(),
+                ));
+            }
+
+            // 3. Metadata Analysis
             let analysis = MetadataService::analyze(&bytes, &filename);
             let mime_type = analysis.metadata["mime_type"]
                 .as_str()
@@ -438,11 +449,29 @@ impl FileService {
         parent_id: Option<String>,
         expiration_hours: Option<i64>,
     ) -> Result<(String, Option<chrono::DateTime<Utc>>), AppError> {
-        // 1. Verify storage file exists
+        // 1. Verify storage file exists AND the caller already holds it. Linking
+        //    is a dedup shortcut, so an arbitrary storage_file_id must never grant
+        //    access to another user's content.
         let sf = StorageFiles::find_by_id(&storage_file_id)
             .one(&self.db)
             .await?
             .ok_or_else(|| AppError::NotFound("Storage file not found".to_string()))?;
+
+        let owned = UserFiles::find()
+            .filter(user_files::Column::UserId.eq(&user_id))
+            .filter(user_files::Column::StorageFileId.eq(&storage_file_id))
+            .filter(user_files::Column::DeletedAt.is_null())
+            .one(&self.db)
+            .await?
+            .is_some();
+        if !owned {
+            tracing::warn!(
+                "user {} attempted to link storage file {} they do not own",
+                user_id,
+                storage_file_id
+            );
+            return Err(AppError::NotFound("Storage file not found".to_string()));
+        }
 
         // 2. Increment ref_count
         let mut active: storage_files::ActiveModel = sf.clone().into();

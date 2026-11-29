@@ -44,17 +44,31 @@ pub async fn pre_check_dedup(
     // 0. Check Quota
     TierService::check_upload_allowed(&state.db, &claims.sub, req.size as u64).await?;
 
-    let existing = StorageFiles::find()
+    // Only dedup against the caller's own live files: a global lookup would
+    // confirm that other users hold content with this hash and hand out their
+    // storage_file_id, which /files/link would then attach to the caller.
+    let storage = StorageFiles::find()
         .filter(storage_files::Column::Hash.eq(&req.full_hash))
         .filter(storage_files::Column::Size.eq(req.size))
         .one(&state.db)
         .await?;
+    let existing = match storage {
+        Some(s) => UserFiles::find()
+            .filter(user_files::Column::UserId.eq(&claims.sub))
+            .filter(user_files::Column::StorageFileId.eq(s.id.clone()))
+            .filter(user_files::Column::DeletedAt.is_null())
+            .filter(user_files::Column::IsFolder.eq(false))
+            .one(&state.db)
+            .await?
+            .map(|_| s),
+        None => None,
+    };
 
-    if let Some(file) = existing {
+    if let Some(storage) = existing {
         Ok(Json(PreCheckResponse {
             exists: true,
             upload_token: None,
-            file_id: Some(file.id),
+            file_id: Some(storage.id),
         }))
     } else {
         Ok(Json(PreCheckResponse {

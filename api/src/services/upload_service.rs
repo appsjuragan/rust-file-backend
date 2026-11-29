@@ -58,6 +58,9 @@ pub struct FileResponse {
 pub struct PartInfo {
     pub part_number: i32,
     pub etag: String,
+    /// Byte length of this part; guards the running total against total_size.
+    #[serde(default)]
+    pub size: i64,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -142,6 +145,9 @@ impl UploadService {
         )
         .await?;
         let safe_filename = crate::utils::validation::sanitize_filename(raw_name, &rules)?;
+        if let Some(ref ft) = req.file_type {
+            crate::utils::validation::validate_mime_type(ft, &rules)?;
+        }
 
         let chunk_size = self.config.chunk_size as i64;
         let total_chunks = (req.total_size as f64 / chunk_size as f64).ceil() as i32;
@@ -205,6 +211,18 @@ impl UploadService {
             ));
         }
 
+        // Every part except the last must be exactly chunk_size; the last part
+        // carries the remainder. This pins total bytes to total_size.
+        let expected = expected_part_size(&session, part_number);
+        if data.len() as i64 != expected {
+            return Err(anyhow!(
+                "Invalid chunk size for part {} (expected {} bytes, got {})",
+                part_number,
+                expected,
+                data.len()
+            ));
+        }
+
         // Upload to S3
         let etag = self
             .storage
@@ -219,6 +237,7 @@ impl UploadService {
             let session_id = session_id.clone();
             let user_id = user_id.clone();
             let etag = etag.clone();
+            let part_size = expected;
             Box::pin(async move {
                 use sea_orm::QuerySelect;
                 let session = upload_sessions::Entity::find_by_id(session_id)
@@ -232,7 +251,11 @@ impl UploadService {
 
                 // Remove if existing (retry)
                 parts.retain(|p| p.part_number != part_number);
-                parts.push(PartInfo { part_number, etag });
+                parts.push(PartInfo {
+                    part_number,
+                    etag,
+                    size: part_size,
+                });
 
                 // Sort by part number for tidiness
                 parts.sort_by_key(|p| p.part_number);
@@ -275,6 +298,26 @@ impl UploadService {
             ));
         }
 
+        // Every part must be present with its pinned size, so the assembled
+        // object is exactly total_size bytes.
+        let mut total_bytes: i64 = 0;
+        for p in &parts {
+            if p.size != expected_part_size(&session, p.part_number) {
+                return Err(anyhow!(
+                    "Part {} has an unexpected recorded size",
+                    p.part_number
+                ));
+            }
+            total_bytes += p.size;
+        }
+        if total_bytes != session.total_size {
+            return Err(anyhow!(
+                "Uploaded size {} does not match declared total_size {}",
+                total_bytes,
+                session.total_size
+            ));
+        }
+
         if let Some(pid) = req.parent_id {
             let parent = crate::entities::user_files::Entity::find_by_id(pid.to_string())
                 .filter(crate::entities::user_files::Column::UserId.eq(&user_id))
@@ -299,21 +342,9 @@ impl UploadService {
             .complete_multipart_upload(&session.s3_key, &session.upload_id, s3_parts)
             .await?;
 
-        // 2. Determine initial hash — use client-provided for fast response, verify async
-        let client_hash = req.hash.clone();
-        let hash = if let Some(ref h) = client_hash {
-            tracing::info!(
-                "Using client-provided hash (will verify async): {} for session: {}",
-                h,
-                session_id
-            );
-            h.clone()
-        } else {
-            // No client hash provided — must compute synchronously
-            tracing::info!(
-                "No client hash provided, calculating synchronously for session: {}",
-                session_id
-            );
+        // 2. Hash is always computed server-side: a client-supplied hash would
+        //    let an upload masquerade as (or poison) another object's dedup entry.
+        let hash = {
             let mut hasher = Xxh3::new();
             let mut stream = self
                 .storage
@@ -321,7 +352,7 @@ impl UploadService {
                 .await?
                 .body
                 .into_async_read();
-            let mut buffer = [0u8; 8192];
+            let mut buffer = [0u8; 65536];
             loop {
                 let n = stream.read(&mut buffer).await?;
                 if n == 0 {
@@ -329,9 +360,7 @@ impl UploadService {
                 }
                 hasher.update(&buffer[..n]);
             }
-            let h = format!("{:032x}", hasher.digest128());
-            tracing::info!("Calculated hash: {} for session: {}", h, session_id);
-            h
+            format!("{:032x}", hasher.digest128())
         };
 
         // 3. Delegate to FileService (uses the hash — possibly client-provided)
@@ -375,22 +404,6 @@ impl UploadService {
             .one(&self.db)
             .await?
             .ok_or_else(|| anyhow!("File created but not found"))?;
-
-        // 6. If client hash was used, spawn async verification task
-        if client_hash.is_some() {
-            let storage = self.storage.clone();
-            let db = self.db.clone();
-            let client_hash_val = hash.clone();
-            let storage_file_id = file.storage_file_id.clone();
-
-            tokio::spawn(async move {
-                if let Err(e) =
-                    verify_hash_async(db, storage, storage_file_id, client_hash_val).await
-                {
-                    tracing::error!("❌ Async hash verification failed: {}", e);
-                }
-            });
-        }
 
         Ok(FileResponse {
             id: file.id,
@@ -456,69 +469,12 @@ impl UploadService {
     }
 }
 
-/// Background task: verify a client-provided hash by re-downloading and hashing the file server-side.
-/// If mismatch, update the storage_files record with the correct hash.
-async fn verify_hash_async(
-    db: DatabaseConnection,
-    storage: Arc<dyn StorageService>,
-    storage_file_id: Option<String>,
-    client_hash: String,
-) -> Result<()> {
-    use crate::entities::storage_files;
-
-    let sf_id = storage_file_id.ok_or_else(|| anyhow!("No storage_file_id to verify"))?;
-
-    let sf = storage_files::Entity::find_by_id(&sf_id)
-        .one(&db)
-        .await?
-        .ok_or_else(|| anyhow!("Storage file not found: {}", sf_id))?;
-
-    tracing::info!(
-        "🔐 Async hash verification started for storage_file: {} (s3: {})",
-        sf_id,
-        sf.s3_key
-    );
-
-    let mut hasher = Xxh3::new();
-    let mut stream = storage
-        .get_object_stream(&sf.s3_key)
-        .await?
-        .body
-        .into_async_read();
-    let mut buffer = [0u8; 65536]; // 64KB buffer for faster streaming
-
-    loop {
-        let n = stream.read(&mut buffer).await?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buffer[..n]);
-    }
-
-    let server_hash = format!("{:032x}", hasher.digest128());
-
-    if server_hash == client_hash {
-        tracing::info!(
-            "✅ Hash verified for storage_file {}: {}",
-            sf_id,
-            server_hash
-        );
+/// Exact byte length a given part must have for the assembled object to equal
+/// `total_size`: full `chunk_size` for every part but the last.
+fn expected_part_size(session: &upload_sessions::Model, part_number: i32) -> i64 {
+    if part_number < session.total_chunks {
+        session.chunk_size
     } else {
-        tracing::warn!(
-            "⚠️ Hash MISMATCH for storage_file {}! Client: {} | Server: {} — updating record.",
-            sf_id,
-            client_hash,
-            server_hash
-        );
-        let mut active: storage_files::ActiveModel = sf.into();
-        active.hash = Set(server_hash.clone());
-        active.update(&db).await?;
-        tracing::info!(
-            "✅ Hash corrected for storage_file {} to: {}",
-            sf_id,
-            server_hash
-        );
+        session.total_size - session.chunk_size * (session.total_chunks as i64 - 1)
     }
-
-    Ok(())
 }

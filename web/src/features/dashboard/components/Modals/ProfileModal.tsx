@@ -18,6 +18,8 @@ interface ProfileModalProps {
   setEditEmail: (val: string) => void;
   editPassword: string;
   setEditPassword: (val: string) => void;
+  currentPassword: string;
+  setCurrentPassword: (val: string) => void;
   trashCleanupDays: number;
   setTrashCleanupDays: (val: number) => void;
   editPin: string;
@@ -37,6 +39,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
   setEditEmail,
   editPassword,
   setEditPassword,
+  currentPassword,
+  setCurrentPassword,
   trashCleanupDays,
   setTrashCleanupDays,
   editPin,
@@ -106,8 +110,22 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
             onChange={(e) => setEditPassword(e.target.value)}
             placeholder="Leave blank to keep current"
             className="rfm-input"
+            autoComplete="new-password"
           />
         </div>
+        {editPassword && (
+          <div className="rfm-form-group">
+            <label>Current Password</label>
+            <input
+              type="password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              placeholder="Required to change password"
+              className="rfm-input"
+              autoComplete="current-password"
+            />
+          </div>
+        )}
         <div className="rfm-form-group">
           <label>Trash Retention Period (Days)</label>
           <input

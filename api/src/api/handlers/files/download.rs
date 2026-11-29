@@ -702,13 +702,17 @@ pub(crate) fn resolve_file_headers(
 
     let encoded_filename = utf8_percent_encode(filename, NON_ALPHANUMERIC).to_string();
 
-    let disposition_type = if !force_download
-        && (content_type.starts_with("video/")
-            || content_type.starts_with("audio/")
-            || content_type.starts_with("image/")
-            || content_type == "application/pdf"
-            || content_type.starts_with("text/"))
-    {
+    // Inline rendering only for types a browser cannot execute script in.
+    // text/*, image/svg+xml, HTML and anything unknown are forced to download
+    // so a same-origin stored-XSS payload can never run under the app's origin.
+    let safe_inline = content_type == "application/pdf"
+        || content_type.starts_with("video/")
+        || content_type.starts_with("audio/")
+        || matches!(
+            content_type.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/avif"
+        );
+    let disposition_type = if !force_download && safe_inline {
         "inline"
     } else {
         "attachment"

@@ -3,7 +3,12 @@ import { request } from "./httpClient";
 export const userService = {
   getProfile: () => request("/users/me"),
 
-  updateProfile: (data: { name?: string; email?: string; password?: string }) =>
+  updateProfile: (data: {
+    name?: string;
+    email?: string;
+    password?: string;
+    current_password?: string;
+  }) =>
     request("/users/me", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
